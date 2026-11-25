@@ -1629,14 +1629,53 @@ function downloadCsvTemplate(filename: string, content: string) {
 }
 
 function parseCsvText(csvText: string): Record<string, string>[] {
-  const lines = csvText.trim().split("\n");
-  const headers = lines[0].split(",").map(h => h.trim().toLowerCase());
-  return lines.slice(1).map(line => {
-    const vals = line.split(",").map(v => v.trim().replace(/^"(.*)"$/, "$1"));
-    const obj: Record<string, string> = {};
-    headers.forEach((h, i) => { obj[h] = vals[i] ?? ""; });
-    return obj;
-  });
+  const records: string[][] = [];
+  let record: string[] = [];
+  let field = "";
+  let quoted = false;
+  const text = csvText.replace(/^\uFEFF/, "");
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char === '"' && text[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (char === '"') {
+        quoted = false;
+      } else {
+        field += char;
+      }
+    } else if (char === '"' && field.length === 0) {
+      quoted = true;
+    } else if (char === ",") {
+      record.push(field);
+      field = "";
+    } else if (char === "\r" || char === "\n") {
+      record.push(field);
+      records.push(record);
+      record = [];
+      field = "";
+      if (char === "\r" && text[i + 1] === "\n") i++;
+    } else {
+      field += char;
+    }
+  }
+
+  if (quoted) throw new Error("CSV contains an unclosed quoted field.");
+  if (field.length > 0 || record.length > 0) {
+    record.push(field);
+    records.push(record);
+  }
+
+  const headers = records.shift()?.map(h => h.trim().toLowerCase()) ?? [];
+  return records
+    .filter(values => values.some(value => value.trim() !== ""))
+    .map(values => {
+      const row: Record<string, string> = {};
+      headers.forEach((header, i) => { row[header] = values[i]?.trim() ?? ""; });
+      return row;
+    });
 }
 
 function ImportModal({ leadType, onClose, onImported }: { leadType: "BUYER" | "SELLER"; onClose: () => void; onImported: () => void }) {
@@ -1670,7 +1709,15 @@ function ImportModal({ leadType, onClose, onImported }: { leadType: "BUYER" | "S
   }
 
   async function doImport() {
-    const rows = fileRows ?? (csvText.trim() ? parseCsvText(csvText) : null);
+    let rows = fileRows;
+    if (!rows && csvText.trim()) {
+      try {
+        rows = parseCsvText(csvText);
+      } catch (e) {
+        setFileError(e instanceof Error ? e.message : "Could not read the CSV file.");
+        return;
+      }
+    }
     if (!rows || rows.length === 0) return;
     setImporting(true);
     const total: { created: number; skipped: number; errors: string[] } = { created: 0, skipped: 0, errors: [] };
@@ -1806,7 +1853,15 @@ function VehicleImportModal({ onClose, onImported }: { onClose: () => void; onIm
   }
 
   async function doImport() {
-    const rows = fileRows ?? (csvText.trim() ? parseCsvText(csvText) : null);
+    let rows = fileRows;
+    if (!rows && csvText.trim()) {
+      try {
+        rows = parseCsvText(csvText);
+      } catch (e) {
+        setFileError(e instanceof Error ? e.message : "Could not read the CSV file.");
+        return;
+      }
+    }
     if (!rows || rows.length === 0) return;
     setImporting(true);
     const total: { created: number; skipped: number; errors: string[] } = { created: 0, skipped: 0, errors: [] };

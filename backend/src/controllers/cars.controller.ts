@@ -1583,19 +1583,20 @@ export async function addCarsSourceLabel(req: OrgRequest, res: Response): Promis
 // Header aliases for a real client's vehicle+insurance tracking sheet
 // (NAME/MOB NUMBER/REG NO/DATE OF REG/ADDRESS/ENG NO/CHASSIS NO/MAKE/
 // MODEL-VAR/FUEL/INS TYPE/INS CO NAME/IDV/OD/NCB/PREM/EXPIRY-RENEWAL/
-// PAYMENT MODE/SHARING) — same generous-matching + notes-fallback approach
-// as bulkImportCarLeads, so nothing gets silently dropped here either.
+// PAYMENT MODE/SHARING), plus the source workbook's Registration Date,
+// Current Address, Vehicle Maker, Vehicle Model, and Fuel Type headers.
+// Unrecognized columns use the same custom-field fallback as bulkImportCarLeads.
 const VEHICLE_FIELD_ALIASES: Record<string, string[]> = {
   ownerName: ["name", "owner name", "customer name"],
   ownerPhone: ["mob numb", "mobile", "mob number", "mobile number", "contact", "phone"],
   registrationNo: ["reg no", "registration no", "registration number", "reg. no"],
-  registrationDate: ["date of reg", "date of registration", "reg date"],
-  ownerAddress: ["address"],
+  registrationDate: ["date of reg", "date of registration", "registration date", "reg date"],
+  ownerAddress: ["address", "current address"],
   engineNo: ["eng no", "engine no", "engine number"],
   chassisNo: ["chassis no", "chassis number"],
-  make: ["make"],
-  model: ["model/var", "model", "model / variant", "model/varient", "variant"],
-  fuelType: ["fuel"],
+  make: ["make", "vehicle maker"],
+  model: ["model/var", "model", "vehicle model", "model / variant", "model/varient", "variant"],
+  fuelType: ["fuel", "fuel type"],
   insType: ["ins type", "insurance type"],
   insProvider: ["ins co nam", "ins co name", "insurance company", "insurer"],
   idv: ["idv"],
