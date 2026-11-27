@@ -2792,6 +2792,52 @@ function HistoricalStatsModal({ onClose, onImported }: { onClose: () => void; on
 // ═══════════════════════════════════════════════════════════════
 type CarsTab = "leads" | "sellerleads" | "preorder" | "vehicles" | "warranty" | "followups" | "reports" | "dnd";
 
+// Buyer/Seller Leads "enquiry date" filter — the date the lead came in
+// (createdAt; bulk import sets it from the sheet's enquiry date).
+type LeadDateMode = "" | "today" | "last7" | "this_month" | "last_month" | "this_year" | "month" | "custom";
+
+// Bounds are built in the browser's local time (from inclusive, to
+// exclusive) and sent to the API as ISO timestamps. The server runs in UTC,
+// so a bare "2026-11-01" would start the day at 05:30 IST and drop early
+// leads. `month` is "YYYY-MM" (mode "month"); `from`/`to` are "YYYY-MM-DD"
+// (mode "custom", either may be blank for an open-ended range).
+function leadDateRange(mode: LeadDateMode, month: string, from: string, to: string): { from?: Date; to?: Date; label: string } | null {
+  const now = new Date();
+  const y = now.getFullYear(), m = now.getMonth(), d = now.getDate();
+  const monthLabel = (date: Date) => date.toLocaleDateString("en-IN", { month: "short", year: "numeric" });
+  const dayLabel = (date: Date) => date.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+  const parseDay = (s: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return undefined;
+    const [yy, mm, dd] = s.split("-").map(Number);
+    return new Date(yy, mm - 1, dd);
+  };
+  switch (mode) {
+    case "today": return { from: new Date(y, m, d), to: new Date(y, m, d + 1), label: "today" };
+    case "last7": return { from: new Date(y, m, d - 6), to: new Date(y, m, d + 1), label: "in the last 7 days" };
+    case "this_month": return { from: new Date(y, m, 1), to: new Date(y, m + 1, 1), label: `in ${monthLabel(now)}` };
+    case "last_month": return { from: new Date(y, m - 1, 1), to: new Date(y, m, 1), label: `in ${monthLabel(new Date(y, m - 1, 1))}` };
+    case "this_year": return { from: new Date(y, 0, 1), to: new Date(y + 1, 0, 1), label: `in ${y}` };
+    case "month": {
+      if (!/^\d{4}-\d{2}$/.test(month)) return null;
+      const [yy, mm] = month.split("-").map(Number);
+      return { from: new Date(yy, mm - 1, 1), to: new Date(yy, mm, 1), label: `in ${monthLabel(new Date(yy, mm - 1, 1))}` };
+    }
+    case "custom": {
+      const f = parseDay(from), t = parseDay(to);
+      if (!f && !t) return null;
+      const label = f && t ? `between ${dayLabel(f)} and ${dayLabel(t)}` : f ? `on or after ${dayLabel(f)}` : `on or before ${dayLabel(t!)}`;
+      return { from: f, to: t && new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1), label };
+    }
+    default: return null;
+  }
+}
+
+// Local-time "YYYY-MM-DD" / "YYYY-MM" for prefilling the date/month inputs
+// (toISOString() would give the UTC day, which is yesterday before 05:30 IST).
+function localYmd(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
 export default function CarsPage() {
   // Buyer Leads / Seller Leads / Pre-order / Vehicles & Insurance are
   // independently grantable Cars sections (see requireModuleAccess.ts on
@@ -2868,6 +2914,13 @@ export default function CarsPage() {
   // historical buyer lead, or an explicit yyyy-mm-dd — lets "Not Contacted"
   // be narrowed/widened instead of always meaning "the org's entire history."
   const [notContactedSince, setNotContactedSince] = useState("");
+  // Enquiry-date filter for Buyer/Seller Leads — see leadDateRange(). Kept
+  // when switching between the two tabs, like the salesperson filter.
+  const [leadDateMode, setLeadDateMode] = useState<LeadDateMode>("");
+  const [leadDateMonth, setLeadDateMonth] = useState("");
+  const [leadDateFrom, setLeadDateFrom] = useState("");
+  const [leadDateTo, setLeadDateTo] = useState("");
+  const leadDates = (tab === "leads" || tab === "sellerleads") ? leadDateRange(leadDateMode, leadDateMonth, leadDateFrom, leadDateTo) : null;
   const LEADS_PAGE_SIZE = 50;
   const [leadsPage, setLeadsPage] = useState(1);
   const [leadsTotal, setLeadsTotal] = useState(0);
@@ -3051,10 +3104,18 @@ export default function CarsPage() {
       const needsStats = tab === "leads" || tab === "sellerleads" || tab === "vehicles" || tab === "warranty";
       const statsParams = new URLSearchParams();
       if (notContactedSince) statsParams.set("notContactedSince", notContactedSince);
+      // Enquiry-date filter: applied to the lead tiles and the list alike, so
+      // e.g. "This month" shows this month's Hot/Warm/Cold counts above the
+      // matching cards. Recomputed per fetch so "today" never goes stale.
+      const dates = (tab === "leads" || tab === "sellerleads") ? leadDateRange(leadDateMode, leadDateMonth, leadDateFrom, leadDateTo) : null;
+      const dateParams = new URLSearchParams();
+      if (dates?.from) dateParams.set("createdFrom", dates.from.toISOString());
+      if (dates?.to) dateParams.set("createdTo", dates.to.toISOString());
+      dateParams.forEach((v, k) => statsParams.set(k, v));
       const statsPromise = needsStats ? api.get(`/cars/stats?${statsParams}`) : Promise.resolve(null);
 
       if (tab === "leads" || tab === "sellerleads") {
-        const filterSig = `${tab}|${search}|${statusFilter}|${leadStageFilter}|${assignedToFilter}|${notContactedFilter}|${contactedFilter}|${notContactedSince}`;
+        const filterSig = `${tab}|${search}|${statusFilter}|${leadStageFilter}|${assignedToFilter}|${notContactedFilter}|${contactedFilter}|${notContactedSince}|${dateParams}`;
         let page = leadsPage;
         if (filterSig !== prevLeadsFilterSig.current) {
           prevLeadsFilterSig.current = filterSig;
@@ -3071,6 +3132,7 @@ export default function CarsPage() {
           if (notContactedSince) params.set("notContactedSince", notContactedSince);
         } else if (statusFilter) params.set("status", statusFilter);
         if (leadStageFilter) params.set("leadStage", leadStageFilter);
+        dateParams.forEach((v, k) => params.set(k, v));
         params.set("leadType", tab === "sellerleads" ? "SELLER" : "BUYER");
         params.set("page", String(page));
         params.set("limit", String(LEADS_PAGE_SIZE));
@@ -3145,7 +3207,7 @@ export default function CarsPage() {
       }
     } catch { /* ignore */ }
     setLoading(false);
-  }, [tab, search, statusFilter, leadOriginFilter, leadStageFilter, assignedToFilter, notContactedFilter, contactedFilter, notContactedSince, leadsPage, preOrdersPage, salesPeriod, insuranceFrom, insuranceTo, dndPage, canSeeBuyer, canSeeSeller, canSeeInsurance]);
+  }, [tab, search, statusFilter, leadOriginFilter, leadStageFilter, assignedToFilter, notContactedFilter, contactedFilter, notContactedSince, leadDateMode, leadDateMonth, leadDateFrom, leadDateTo, leadsPage, preOrdersPage, salesPeriod, insuranceFrom, insuranceTo, dndPage, canSeeBuyer, canSeeSeller, canSeeInsurance]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -3209,6 +3271,9 @@ export default function CarsPage() {
       {/* Stats — scoped to whichever section tab is active, instead of a
           fixed mix that showed Buyer-lead counts even while looking at
           Vehicles & Insurance (or vehicle counts while on Seller Leads). */}
+      {stats && leadDates && (
+        <p className="text-[11px] mb-2" style={{ color: "var(--text-ghost)" }}>Counts below are for leads enquired {leadDates.label}</p>
+      )}
       {stats && (tab === "leads" || tab === "sellerleads" || tab === "vehicles" || tab === "warranty") && (
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">
           {[
@@ -3308,7 +3373,41 @@ export default function CarsPage() {
             {employees.map(emp => <option key={emp.id} value={emp.id}>{emp.name}</option>)}
           </select>
         )}
-        {tab === "leads" && notContactedFilter && (
+        {(tab === "leads" || tab === "sellerleads") && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <select style={S.inp} value={leadDateMode} title="Filter by enquiry date (when the lead came in)"
+              onChange={e => {
+                const mode = e.target.value as LeadDateMode;
+                const today = new Date();
+                if (mode === "month" && !leadDateMonth) setLeadDateMonth(localYmd(today).slice(0, 7));
+                if (mode === "custom" && !leadDateFrom && !leadDateTo) {
+                  setLeadDateFrom(localYmd(new Date(today.getFullYear(), today.getMonth(), 1)));
+                  setLeadDateTo(localYmd(today));
+                }
+                setLeadDateMode(mode);
+              }}>
+              <option value="">All dates</option>
+              <option value="today">Today</option>
+              <option value="last7">Last 7 days</option>
+              <option value="this_month">This month</option>
+              <option value="last_month">Last month</option>
+              <option value="this_year">This year</option>
+              <option value="month">Choose month…</option>
+              <option value="custom">Custom range…</option>
+            </select>
+            {leadDateMode === "month" && (
+              <input type="month" style={S.inp} value={leadDateMonth} onChange={e => setLeadDateMonth(e.target.value)} />
+            )}
+            {leadDateMode === "custom" && (
+              <>
+                <input type="date" style={S.inp} value={leadDateFrom} max={leadDateTo || undefined} onChange={e => setLeadDateFrom(e.target.value)} aria-label="From date" />
+                <span style={{ fontSize: 11, color: "var(--text-ghost)" }}>to</span>
+                <input type="date" style={S.inp} value={leadDateTo} min={leadDateFrom || undefined} onChange={e => setLeadDateTo(e.target.value)} aria-label="To date" />
+              </>
+            )}
+          </div>
+        )}
+        {tab === "leads" && notContactedFilter && !leadDates && (
           <div className="flex items-center gap-2">
             <span style={{ fontSize: 11, color: "var(--text-ghost)" }}>Created since</span>
             <select style={S.inp} value={notContactedSince === "all" ? "all" : (notContactedSince ? "custom" : "")}
@@ -3332,7 +3431,7 @@ export default function CarsPage() {
         )}
         {(tab === "leads" || tab === "sellerleads") && (
           <span className="text-xs ml-auto" style={{ color: "var(--text-ghost)" }}>
-            {leadsTotal} lead{leadsTotal !== 1 ? "s" : ""}{assignedToFilter ? ` assigned to ${employees.find(e => e.id === assignedToFilter)?.name ?? ""}` : ""}
+            {leadsTotal} lead{leadsTotal !== 1 ? "s" : ""}{assignedToFilter ? ` assigned to ${employees.find(e => e.id === assignedToFilter)?.name ?? ""}` : ""}{leadDates ? ` · enquired ${leadDates.label}` : ""}
           </span>
         )}
       </div>

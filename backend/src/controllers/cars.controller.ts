@@ -68,6 +68,24 @@ async function notContactedWhere(orgId: string, since: Date | undefined): Promis
   return where;
 }
 
+// Buyer/Seller Leads "enquiry date" filter (createdFrom/createdTo query
+// params). Matches on createdAt, which bulk import sets to the sheet's
+// enquiry date (see bulkImportCarLeads), so imported and hand-added leads
+// are filtered on the same meaning. The browser sends full ISO timestamps
+// for its own local-day boundaries (from inclusive, to exclusive): this
+// server runs in UTC, so it can't tell where an IST "1 November" begins.
+// Returns undefined when neither bound is given, null when one is malformed.
+function createdAtRange(rawFrom: unknown, rawTo: unknown): { gte?: Date; lt?: Date } | undefined | null {
+  const range: { gte?: Date; lt?: Date } = {};
+  for (const [key, raw] of [["gte", rawFrom], ["lt", rawTo]] as const) {
+    if (raw === undefined || raw === "") continue;
+    const d = new Date(String(raw));
+    if (isNaN(d.getTime())) return null;
+    range[key] = d;
+  }
+  return range.gte || range.lt ? range : undefined;
+}
+
 // Leads with a non-empty imported/maintained "Lead Status" custom field are
 // treated as contacted. Keep this paired with notContactedWhere() so the two
 // Buyer Leads filters use the same source of truth.
@@ -327,7 +345,9 @@ const activityLogSchema = z.object({
 
 export async function listCarLeads(req: OrgRequest, res: Response): Promise<void> {
   try {
-    const { status, leadStage, search, assignedToId, dnc, followUp, leadType, contacted, notContacted, notContactedSince, page = "1", limit = "50" } = req.query as Record<string, string>;
+    const { status, leadStage, search, assignedToId, dnc, followUp, leadType, contacted, notContacted, notContactedSince, createdFrom, createdTo, page = "1", limit = "50" } = req.query as Record<string, string>;
+    const dateRange = createdAtRange(createdFrom, createdTo);
+    if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const where: any = { organizationId: req.organizationId!, isDoNotCall: dnc === "true" };
     if (status) where.status = status;
@@ -343,6 +363,10 @@ export async function listCarLeads(req: OrgRequest, res: Response): Promise<void
     } else if (notContacted === "true") {
       Object.assign(where, await notContactedWhere(req.organizationId!, resolveNotContactedSince(notContactedSince)));
     }
+    // An explicit enquiry-date range replaces Not Contacted's default
+    // recency window rather than intersecting with it — "This year" should
+    // mean the whole year, not silently just the last 60 days of it.
+    if (dateRange) where.createdAt = dateRange;
     where.isDoNotCall = dnc === "true";
     // "Due today or overdue" worklist — same shape as the CRM Leads module's
     // equivalent filter, used by the dashboard's Today's Follow-ups panel.
@@ -2251,17 +2275,23 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     // Lead tiles count the same leads the caller's list shows — a login held
     // to its own leads must not see org-wide totals.
     const ownLeads = (await shreyaCarsOwnLeadsScope(req)) ?? {};
+    // Same enquiry-date filter as listCarLeads, so the tiles count exactly
+    // the period the Buyer/Seller list is showing. Lead tiles only; the
+    // vehicle counts below ignore it.
+    const dateRange = createdAtRange(req.query.createdFrom, req.query.createdTo);
+    if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
+    const leadScope = { ...ownLeads, ...(dateRange ? { createdAt: dateRange } : {}) };
 
     const [totalLeads, byStatus, buyerLeads, byStatusBuyer, sellerLeads, byStatusSeller, totalVehicles, inStock, sold, expiringSoonRows] = await Promise.all([
-      db().carLead.count({ where: { organizationId: orgId, isDoNotCall: false, ...ownLeads } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, isDoNotCall: false, ...ownLeads }, _count: true }),
+      db().carLead.count({ where: { organizationId: orgId, isDoNotCall: false, ...leadScope } }),
+      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, isDoNotCall: false, ...leadScope }, _count: true }),
       // Buyer/Seller are shown as separate tabs in the UI, so "Total Leads /
       // Hot / Urgent" needs its own count per category — a single combined
       // number was hiding how many of each type there actually were.
-      db().carLead.count({ where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...ownLeads } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...ownLeads }, _count: true }),
-      db().carLead.count({ where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...ownLeads } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...ownLeads }, _count: true }),
+      db().carLead.count({ where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...leadScope } }),
+      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...leadScope }, _count: true }),
+      db().carLead.count({ where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...leadScope } }),
+      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...leadScope }, _count: true }),
       db().vehicle.count({ where: { organizationId: orgId, isDoNotCall: false } }),
       db().vehicle.count({ where: { organizationId: orgId, status: "IN_STOCK", isDoNotCall: false } }),
       db().vehicle.count({ where: { organizationId: orgId, status: "SOLD", isDoNotCall: false } }),
@@ -2291,9 +2321,10 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     // "Not Contacted" buyer count — same windowed definition as listCarLeads'
     // notContacted filter (notContactedSince=<date>|"all" query param), so the
     // stat tile and the list it links to always agree on the exact same count.
-    const notContactedSinceResolved = resolveNotContactedSince(req.query.notContactedSince as string | undefined);
+    // An enquiry-date range replaces the default window, same as the list.
+    const notContactedSinceResolved = dateRange ? undefined : resolveNotContactedSince(req.query.notContactedSince as string | undefined);
     const notContactedBuyer = await db().carLead.count({
-      where: { ...(await notContactedWhere(orgId, notContactedSinceResolved)), ...ownLeads },
+      where: { ...(await notContactedWhere(orgId, notContactedSinceResolved)), ...leadScope },
     });
 
     ok(res, {
