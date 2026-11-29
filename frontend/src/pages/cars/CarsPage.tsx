@@ -97,7 +97,9 @@ const HYPOTHECATION_OPTS: Record<string, string> = { YES: "Yes", CLOSED: "Closed
 // full VEHICLE_CATALOG fuel/transmission lists used by the actual Vehicle
 // inventory forms (AddVehicleModal etc.), which still need the broader set.
 const LEAD_FUEL_TYPES = ["Petrol", "Diesel", "EV", "Hybrid", "CNG"] as const;
-const LEAD_TRANSMISSION_TYPES = ["AT", "MT", "IMT"] as const;
+// "ANY" = customer has no preference. Uppercase like the rest because the
+// backend stores this field via up(), so a saved lead reopens on the same option.
+const LEAD_TRANSMISSION_TYPES = ["AT", "MT", "IMT", "ANY"] as const;
 
 // Plain fixed-list select that still shows a legacy value saved before this
 // list existed (e.g. "Manual" from the old broader catalog) instead of
