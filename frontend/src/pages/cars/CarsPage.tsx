@@ -3289,10 +3289,10 @@ export default function CarsPage() {
               const byStatusClick = (s: string) => () => { setTab(catTab); setStatusFilter(s); setNotContactedFilter(false); setContactedFilter(false); setNotContactedSince(""); };
               return [
                 { label: `${catLabel} Leads`, value: cat?.total ?? 0, color: "#818cf8", onClick: byStatusClick("") },
-                // One tile per status (same set as the Status dropdown, minus
-                // CONVERTED which isn't manually chosen) so every bucket —
-                // not just Hot/Urgent — is visible at a glance here too.
-                ...LEAD_STATUSES.filter(s => s !== "CONVERTED").map(s => ({
+                // One tile per status, so every bucket — not just Hot/Urgent —
+                // is visible at a glance. Includes CONVERTED (set by Convert to
+                // Sale, never picked by hand) so the tiles add up to the total.
+                ...LEAD_STATUSES.map(s => ({
                   label: LEAD_STATUS[s].label,
                   value: cat?.byStatus?.find((row: any) => row.status === s)?._count ?? 0,
                   color: LEAD_STATUS[s].color,
