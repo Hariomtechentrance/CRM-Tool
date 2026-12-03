@@ -3,7 +3,7 @@ import { authenticate } from "../middleware/auth";
 import { requireOrgContext } from "../middleware/orgContext";
 import { requireCarsSection, requireAnyCarsSection } from "../middleware/requireModuleAccess";
 import {
-  listCarLeads, getCarLead, createCarLead, updateCarLead, deleteCarLead, listCarLeadPhoneMatches,
+  listCarLeads, exportCarLeads, getCarLead, createCarLead, updateCarLead, deleteCarLead, listCarLeadPhoneMatches,
   bulkImportCarLeads, convertCarLead, upsertCarBooking, upsertCarDelivery,
   listCarLeadActivities, addCarLeadActivity,
   listVehicles, getVehicle, createVehicle, updateVehicle, bulkImportVehicles,
@@ -42,6 +42,7 @@ router.get("/leads",                 listCarLeads);
 router.post("/leads",                createCarLead);
 router.post("/leads/bulk-import",    bulkImportCarLeads);
 router.get("/leads/phone-matches",   requireAnyCarsSection(), listCarLeadPhoneMatches);
+router.get("/leads/export",          exportCarLeads); // before /leads/:id; same section checks as GET /leads
 router.get("/leads/:id",             getCarLead);
 router.patch("/leads/:id",           updateCarLead);
 router.delete("/leads/:id",          deleteCarLead);

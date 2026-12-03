@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Plus, Search, X, Upload, Download, Phone, Mail, Car, ShieldAlert,
-  AlertTriangle, CheckCircle, ArrowRight, Pencil, MoreVertical, FileText, Trash2, Clock, Tag, MessageCircle, ArrowLeftRight,
+  AlertTriangle, CheckCircle, ArrowRight, Pencil, MoreVertical, FileText, Trash2, Clock, Tag, MessageCircle, ArrowLeftRight, FileSpreadsheet,
 } from "lucide-react";
 import api from "@/lib/api";
 import { getApiError } from "@/lib/utils";
@@ -2840,13 +2840,180 @@ function localYmd(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
+// The Buyer/Seller Leads filters as API query params. Shared by the list
+// fetch and "Download Leads", so a download always contains exactly the
+// leads the filters show on screen (every page of them).
+function leadFilterParams(f: {
+  tab: CarsTab; search: string; assignedTo: string; contacted: boolean; notContacted: boolean;
+  notContactedSince: string; status: string; stage: string; dateParams: URLSearchParams;
+}): URLSearchParams {
+  const params = new URLSearchParams();
+  if (f.search) params.set("search", f.search);
+  if (f.assignedTo) params.set("assignedToId", f.assignedTo);
+  if (f.contacted) {
+    params.set("contacted", "true");
+  } else if (f.notContacted) {
+    params.set("notContacted", "true");
+    if (f.notContactedSince) params.set("notContactedSince", f.notContactedSince);
+  } else if (f.status) params.set("status", f.status);
+  if (f.stage) params.set("leadStage", f.stage);
+  f.dateParams.forEach((v, k) => params.set(k, v));
+  params.set("leadType", f.tab === "sellerleads" ? "SELLER" : "BUYER");
+  return params;
+}
+
+// ── Download Leads (Excel) ───────────────────────────────────────────────
+type ExportLead = CarLead & { assignedToName?: string | null; customValues?: Record<string, string>; [key: string]: unknown };
+
+// DD/MM/YYYY in the viewer's local time — the same day the app shows.
+function fmtDay(v?: string | null): string {
+  if (!v) return "";
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return "";
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+function slugify(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+}
+
+// Sheet 1 "Leads": one row per lead, the fields the Add/Edit form shows for
+// that lead type, then any custom fields (imported sheet columns) that hold
+// a value. Sheet 2 "Summary": counts by enquiry month and by salesperson,
+// one column per status, for the leads in this file.
+function buildLeadsWorkbook(
+  XLSX: typeof import("xlsx"),
+  o: { leads: ExportLead[]; customFields: { id: string; label: string }[]; leadType: "BUYER" | "SELLER"; title: string; filters: string; downloadedBy: string },
+) {
+  type Col = [string, (l: ExportLead) => string | number];
+  const yesNo = (b?: boolean | null) => (b === true ? "Yes" : b === false ? "No" : "");
+  const label = (map: Record<string, string>, v?: string | null) => (v ? map[v] ?? v : "");
+  const num = (v?: number | null) => (v === null || v === undefined ? "" : v);
+  const head: Col[] = [
+    ["Enquiry Date", l => fmtDay(l.createdAt)],
+    ["Name", l => l.name ?? ""],
+    ["Phone", l => String(l.phone ?? "")],
+    ["Status", l => LEAD_STATUS[l.status]?.label ?? l.status ?? ""],
+    ["Lead Stage", l => (l.leadStage ? LEAD_STAGE[l.leadStage]?.label ?? l.leadStage : "")],
+    ["Assigned To", l => l.assignedToName || l.assignedToLabel || ""],
+    ["Lead Source", l => (l.source === "OTHER" && l.sourceOther ? l.sourceOther : label(SOURCES, l.source))],
+    ["Next Follow-up", l => fmtDay(l.nextFollowUpDate)],
+    ["Last Contacted", l => fmtDay(l.lastContactedAt)],
+    ["Email", l => l.email ?? ""],
+    ["Location", l => l.location ?? ""],
+    ["Make", l => l.interestedMake ?? ""],
+    ["Model", l => l.interestedModel ?? ""],
+    ["Variant", l => l.variant ?? ""],
+    ["Fuel Type", l => l.fuelType ?? ""],
+    ["Transmission", l => l.transmission ?? ""],
+    ["Mfg Year", l => l.mfgYear ?? ""],
+  ];
+  const buyerCols: Col[] = [
+    ...head,
+    ["Reg Year", l => num(l.regYear)],
+    ["Reg Month", l => num(l.regMonth)],
+    ["Showroom History", l => label(SHOWROOM_HISTORY_OPTS, l.showroomHistory)],
+    ["Budget", l => l.budgetRangeText || [l.budgetMin, l.budgetMax].filter(v => v !== null && v !== undefined).join(" – ")],
+    ["Payment", l => label(PAYMENT_PREFS, l.paymentPreference)],
+    ["Test Drive Done", l => yesNo(l.testDriveDone)],
+    ["Booking Done", l => yesNo(l.bookingDone)],
+    ["Also Open To", l => (l.additionalInterestedVehicles ?? []).map(v => [v.make, v.model].filter(Boolean).join(" ")).filter(Boolean).join(", ")],
+    ["Preferred Year From", l => num(l.preferredYearFrom)],
+    ["Preferred Year To", l => num(l.preferredYearTo)],
+    ["Fuel Preferences", l => (l.fuelPreferences ?? []).join(", ")],
+    ["Transmission Preferences", l => (l.transmissionPreferences ?? []).join(", ")],
+    ["Colour Preference", l => l.colorPreference ?? ""],
+    ["Local / Any", l => label(REGISTRATION_PREFS, l.registrationPref)],
+    ["Purchase Plan", l => label(PURCHASE_PLANS, l.purchasePlan)],
+    ["Exchange Car?", l => yesNo(l.hasExchangeVehicle)],
+    ["Exchange Car Details", l => l.tradeInVehicle ?? ""],
+    ["Notes", l => l.notes ?? ""],
+  ];
+  const sellerCols: Col[] = [
+    ...head,
+    ["Mfg Month", l => num(l.mfgMonth)],
+    ["Reg Year", l => num(l.regYear)],
+    ["Reg Month", l => num(l.regMonth)],
+    ["Insurance Type", l => label(SELLER_INSURANCE_TYPES, l.sellerInsuranceType)],
+    ["Insurance Valid Till", l => fmtDay(l.insuranceValidTill)],
+    ["KMs Driven", l => num(l.kms)],
+    ["Showroom History", l => label(SHOWROOM_HISTORY_OPTS, l.showroomHistory)],
+    ["Hypothecation", l => label(HYPOTHECATION_OPTS, l.hypothecationStatus)],
+    ["Asking Price Min (₹)", l => num(l.budgetMin)],
+    ["Asking Price Max (₹)", l => num(l.budgetMax)],
+    ["Refurb Notes", l => l.refurbNotes ?? ""],
+    ["Notes", l => l.notes ?? ""],
+  ];
+  const cols = o.leadType === "SELLER" ? sellerCols : buyerCols;
+  // A custom field named like a built-in column ("Local/Any" vs "Local / Any")
+  // gets a suffix so the two can't be mistaken for each other.
+  const headerKey = (h: string) => h.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const taken = new Set(cols.map(([h]) => headerKey(h)));
+  for (const f of o.customFields) {
+    const header = taken.has(headerKey(f.label)) ? `${f.label} (custom field)` : f.label;
+    taken.add(headerKey(header));
+    cols.push([header, l => l.customValues?.[f.id] ?? ""]);
+  }
+
+  const rows = o.leads.map(l => cols.map(([, get]) => get(l)));
+  const leadsSheet = XLSX.utils.aoa_to_sheet([cols.map(([h]) => h), ...rows]);
+  leadsSheet["!cols"] = cols.map(([h], c) => ({
+    wch: Math.min(40, Math.max(h.length + 2, ...rows.slice(0, 500).map(r => String(r[c] ?? "").length + 1))),
+  }));
+  leadsSheet["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length, c: cols.length - 1 } }) };
+
+  // Summary: same status set (and order) as the cards on the page.
+  const statusLabels = LEAD_STATUSES.map(s => LEAD_STATUS[s].label);
+  const countTable = (heading: string, keyOf: (l: ExportLead) => { key: string; label: string }, order: (a: [string, { label: string; counts: number[] }], b: [string, { label: string; counts: number[] }]) => number) => {
+    const groups = new Map<string, { label: string; counts: number[] }>();
+    for (const l of o.leads) {
+      const { key, label: groupLabel } = keyOf(l);
+      const g = groups.get(key) ?? { label: groupLabel, counts: LEAD_STATUSES.map(() => 0) };
+      const i = LEAD_STATUSES.indexOf(l.status);
+      if (i >= 0) g.counts[i]++;
+      groups.set(key, g);
+    }
+    const sorted = [...groups.entries()].sort(order);
+    const totals = LEAD_STATUSES.map((_, i) => sorted.reduce((n, [, g]) => n + g.counts[i], 0));
+    return [
+      [heading, ...statusLabels, "Total"],
+      ...sorted.map(([, g]) => [g.label, ...g.counts, g.counts.reduce((a, b) => a + b, 0)]),
+      ["Total", ...totals, totals.reduce((a, b) => a + b, 0)],
+    ];
+  };
+  const byMonth = countTable("By enquiry month", l => {
+    const d = new Date(l.createdAt);
+    return { key: localYmd(d).slice(0, 7), label: d.toLocaleDateString("en-IN", { month: "short", year: "numeric" }) };
+  }, ([a], [b]) => a.localeCompare(b));
+  const bySalesperson = countTable("By salesperson", l => {
+    const name = l.assignedToName || l.assignedToLabel || "";
+    return { key: name || "￿", label: name || "Unassigned" };
+  }, ([ak, a], [bk, b]) => (ak === "￿" ? 1 : bk === "￿" ? -1 : b.counts.reduce((x, y) => x + y, 0) - a.counts.reduce((x, y) => x + y, 0)));
+  const summarySheet = XLSX.utils.aoa_to_sheet([
+    [o.title],
+    ["Filters", o.filters],
+    ["Downloaded", o.downloadedBy],
+    ["Total leads", o.leads.length],
+    [],
+    ...byMonth,
+    [],
+    ...bySalesperson,
+  ]);
+  summarySheet["!cols"] = [{ wch: 26 }, ...statusLabels.map(s => ({ wch: Math.max(9, s.length + 2) })), { wch: 8 }];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, leadsSheet, "Leads");
+  XLSX.utils.book_append_sheet(wb, summarySheet, "Summary");
+  return wb;
+}
+
 export default function CarsPage() {
   // Buyer Leads / Seller Leads / Pre-order / Vehicles & Insurance are
   // independently grantable Cars sections (see requireModuleAccess.ts on
   // the backend) — a user with only CARS.BUYER should only ever see the
   // Buyer Leads tab, not the others. Holding the broad legacy "CARS" key
   // (or being OWNER/ADMIN) still unlocks every section, unchanged from before.
-  const { moduleAccess, activeOrg } = useAuthStore();
+  const { moduleAccess, activeOrg, user } = useAuthStore();
   const isOrgAdmin = activeOrg?.role === "OWNER" || activeOrg?.role === "ADMIN";
   const canSeeBuyer = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.BUYER");
   const canSeeSeller = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.SELLER");
@@ -3004,6 +3171,64 @@ export default function CarsPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const employeeName = (id?: string) => employees.find(e => e.id === id)?.name;
 
+  // "Download Leads": every lead matching the current Buyer/Seller filters
+  // (status, stage, salesperson, date, search) as an Excel file. Any login
+  // can use it; the server applies the same access rules as the list, so a
+  // salesperson only ever gets their own leads.
+  const [downloadingLeads, setDownloadingLeads] = useState(false);
+  async function downloadLeads() {
+    if (tab !== "leads" && tab !== "sellerleads") return;
+    setActionError("");
+    setDownloadingLeads(true);
+    try {
+      const dates = leadDateRange(leadDateMode, leadDateMonth, leadDateFrom, leadDateTo);
+      const dateParams = new URLSearchParams();
+      if (dates?.from) dateParams.set("createdFrom", dates.from.toISOString());
+      if (dates?.to) dateParams.set("createdTo", dates.to.toISOString());
+      const params = leadFilterParams({
+        tab, search, assignedTo: assignedToFilter, contacted: contactedFilter, notContacted: notContactedFilter,
+        notContactedSince, status: statusFilter, stage: leadStageFilter, dateParams,
+      });
+      const r = await api.get(`/cars/leads/export?${params}`, { timeout: 120000 });
+      const { leads: rows, customFields, truncated, maxRows } = r.data.data as { leads: ExportLead[]; customFields: { id: string; label: string }[]; truncated: boolean; maxRows: number };
+      if (!rows.length) { setActionError("No leads match the current filters, so there is nothing to download."); return; }
+
+      const leadType = tab === "sellerleads" ? "SELLER" : "BUYER";
+      const salesperson = assignedToFilter ? employeeName(assignedToFilter) ?? "Selected salesperson" : "";
+      const statusText = contactedFilter ? "Contacted (Lead Status set)" : notContactedFilter ? "Not Contacted" : statusFilter ? LEAD_STATUS[statusFilter]?.label ?? statusFilter : "";
+      const filters = [
+        statusText || "All statuses",
+        leadStageFilter ? LEAD_STAGE[leadStageFilter]?.label ?? leadStageFilter : "All stages",
+        salesperson || "All salespeople",
+        dates ? `Enquired ${dates.label}` : "All dates",
+        ...(search ? [`Search "${search}"`] : []),
+      ].join(" · ");
+      const now = new Date();
+      const XLSX = await import("xlsx");
+      const wb = buildLeadsWorkbook(XLSX, {
+        leads: rows, customFields, leadType,
+        title: `${activeOrg?.name ?? "Car Resale"} — ${leadType === "SELLER" ? "Seller" : "Buyer"} leads`,
+        filters,
+        downloadedBy: `${fmtDay(now.toISOString())} ${now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}${user?.name ? ` by ${user.name}` : ""}`,
+      });
+      const fileName = [
+        slugify(activeOrg?.slug || activeOrg?.name || "car-resale"),
+        leadType === "SELLER" ? "seller-leads" : "buyer-leads",
+        statusText && slugify(statusText),
+        leadStageFilter && slugify(LEAD_STAGE[leadStageFilter]?.label ?? leadStageFilter),
+        salesperson && slugify(salesperson),
+        dates && slugify(dates.label.replace(/^in /, "")),
+        localYmd(now),
+      ].filter(Boolean).join("-") + ".xlsx";
+      XLSX.writeFile(wb, fileName);
+      if (truncated) setActionError(`Only the first ${maxRows.toLocaleString("en-IN")} leads were downloaded. Narrow the filters (e.g. by month) to get the rest.`);
+    } catch (e) {
+      setActionError(getApiError(e));
+    } finally {
+      setDownloadingLeads(false);
+    }
+  }
+
   async function setLeadDnd(lead: CarLead, isDoNotCall: boolean) {
     setActionError("");
     try {
@@ -3114,6 +3339,9 @@ export default function CarsPage() {
       if (dates?.from) dateParams.set("createdFrom", dates.from.toISOString());
       if (dates?.to) dateParams.set("createdTo", dates.to.toISOString());
       dateParams.forEach((v, k) => statsParams.set(k, v));
+      // Salesperson filter: the tiles count the chosen person's leads too,
+      // so the Owner can check one salesperson's Hot/Warm/Cold at a glance.
+      if ((tab === "leads" || tab === "sellerleads") && assignedToFilter) statsParams.set("assignedToId", assignedToFilter);
       const statsPromise = needsStats ? api.get(`/cars/stats?${statsParams}`) : Promise.resolve(null);
 
       if (tab === "leads" || tab === "sellerleads") {
@@ -3124,18 +3352,10 @@ export default function CarsPage() {
           page = 1;
           if (leadsPage !== 1) setLeadsPage(1);
         }
-        const params = new URLSearchParams();
-        if (search) params.set("search", search);
-        if (assignedToFilter) params.set("assignedToId", assignedToFilter);
-        if (contactedFilter) {
-          params.set("contacted", "true");
-        } else if (notContactedFilter) {
-          params.set("notContacted", "true");
-          if (notContactedSince) params.set("notContactedSince", notContactedSince);
-        } else if (statusFilter) params.set("status", statusFilter);
-        if (leadStageFilter) params.set("leadStage", leadStageFilter);
-        dateParams.forEach((v, k) => params.set(k, v));
-        params.set("leadType", tab === "sellerleads" ? "SELLER" : "BUYER");
+        const params = leadFilterParams({
+          tab, search, assignedTo: assignedToFilter, contacted: contactedFilter, notContacted: notContactedFilter,
+          notContactedSince, status: statusFilter, stage: leadStageFilter, dateParams,
+        });
         params.set("page", String(page));
         params.set("limit", String(LEADS_PAGE_SIZE));
         const [statsRes, r] = await Promise.all([statsPromise, api.get(`/cars/leads?${params}`)]);
@@ -3252,6 +3472,10 @@ export default function CarsPage() {
                 <Download style={{ width: 13, height: 13 }} /> Export Format
               </button>
               <button onClick={() => setShowImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
+              <button onClick={downloadLeads} disabled={downloadingLeads} style={{ ...S.ghost, opacity: downloadingLeads ? 0.6 : 1, cursor: downloadingLeads ? "wait" : "pointer" }}
+                title="Download every lead matching the current filters as an Excel file">
+                <FileSpreadsheet style={{ width: 13, height: 13 }} /> {downloadingLeads ? "Preparing…" : "Download Leads"}
+              </button>
               <button onClick={() => { setEditLead(null); setShowLeadModal(true); }} style={S.btn}><Plus style={{ width: 13, height: 13 }} /> Add {tab === "sellerleads" ? "Seller " : ""}Lead</button>
             </>
           ) : tab === "preorder" ? (
@@ -3273,8 +3497,10 @@ export default function CarsPage() {
       {/* Stats — scoped to whichever section tab is active, instead of a
           fixed mix that showed Buyer-lead counts even while looking at
           Vehicles & Insurance (or vehicle counts while on Seller Leads). */}
-      {stats && leadDates && (
-        <p className="text-[11px] mb-2" style={{ color: "var(--text-ghost)" }}>Counts below are for leads enquired {leadDates.label}</p>
+      {stats && (tab === "leads" || tab === "sellerleads") && (leadDates || assignedToFilter) && (
+        <p className="text-[11px] mb-2" style={{ color: "var(--text-ghost)" }}>
+          Counts below are for {assignedToFilter ? `${employees.find(e => e.id === assignedToFilter)?.name ?? "the selected salesperson"}'s ` : ""}leads{leadDates ? ` enquired ${leadDates.label}` : ""}
+        </p>
       )}
       {stats && (tab === "leads" || tab === "sellerleads" || tab === "vehicles" || tab === "warranty") && (
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">

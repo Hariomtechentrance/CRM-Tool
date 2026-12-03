@@ -343,7 +343,19 @@ const activityLogSchema = z.object({
 // Leads
 // ═══════════════════════════════════════════════════════════════
 
-export async function listCarLeads(req: OrgRequest, res: Response): Promise<void> {
+export function listCarLeads(req: OrgRequest, res: Response): Promise<void> {
+  return queryCarLeads(req, res, "list");
+}
+
+// "Download Leads" (GET /cars/leads/export): runs the exact same filter and
+// access logic as the list (status/stage/salesperson/date/search, section
+// access, Shreya Cars own-leads scope), so the file always matches what the
+// user is looking at — just every matching row instead of one 50-row page.
+export function exportCarLeads(req: OrgRequest, res: Response): Promise<void> {
+  return queryCarLeads(req, res, "export");
+}
+
+async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "export"): Promise<void> {
   try {
     const { status, leadStage, search, assignedToId, dnc, followUp, leadType, contacted, notContacted, notContactedSince, createdFrom, createdTo, page = "1", limit = "50" } = req.query as Record<string, string>;
     const dateRange = createdAtRange(createdFrom, createdTo);
@@ -441,6 +453,7 @@ export async function listCarLeads(req: OrgRequest, res: Response): Promise<void
     const orderBy: any = (followUp === "due" || followUp === "all")
       ? [{ nextFollowUpDate: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }]
       : { createdAt: "desc" };
+    if (mode === "export") { await sendCarLeadsExport(req, res, where, orderBy); return; }
     const [leads, total] = await Promise.all([
       db().carLead.findMany({ where, skip, take: parseInt(limit), orderBy, include: { booking: true, delivery: true } }),
       db().carLead.count({ where }),
@@ -457,6 +470,64 @@ export async function listCarLeads(req: OrgRequest, res: Response): Promise<void
 
     ok(res, { leads: leadsOut, total, page: parseInt(page), limit: parseInt(limit) });
   } catch (e) { serverError(res, e); }
+}
+
+// One download is capped so a very large org can't exhaust the server's
+// memory; far above any current org's lead count. The response says when
+// it was hit, and the page tells the user to narrow the filters.
+const LEADS_EXPORT_MAX_ROWS = 20000;
+
+// Export half of queryCarLeads: `where`/`orderBy` are already fully built
+// (filters + access scope), this only fetches every matching row and adds
+// what a spreadsheet needs that the list view doesn't send — salesperson
+// names and custom-field values (imported sheet columns like "Lead Status").
+async function sendCarLeadsExport(req: OrgRequest, res: Response, where: any, orderBy: any): Promise<void> {
+  const orgId = req.organizationId!;
+  const rows: any[] = await db().carLead.findMany({ where, orderBy, take: LEADS_EXPORT_MAX_ROWS + 1 });
+  const truncated = rows.length > LEADS_EXPORT_MAX_ROWS;
+  const leads = truncated ? rows.slice(0, LEADS_EXPORT_MAX_ROWS) : rows;
+
+  const nameById = await assigneeNamesById(orgId, leads.map(l => l.assignedToId));
+
+  const entities = [...new Set(leads.map(l => (l.leadType === "SELLER" ? "CAR_SELLER_LEAD" : "CAR_BUYER_LEAD")))];
+  const fields: { id: string; label: string }[] = entities.length
+    ? await db().customField.findMany({ where: { organizationId: orgId, entity: { in: entities }, isActive: true }, select: { id: true, label: true }, orderBy: { sortOrder: "asc" } })
+    : [];
+  const valuesByLead = new Map<string, Record<string, string>>();
+  if (fields.length) {
+    const fieldIds = fields.map(f => f.id);
+    const leadIds = leads.map(l => l.id);
+    for (let i = 0; i < leadIds.length; i += 5000) {
+      const values: { customFieldId: string; entityId: string; value: string | null }[] = await db().customFieldValue.findMany({
+        where: { customFieldId: { in: fieldIds }, entityId: { in: leadIds.slice(i, i + 5000) }, value: { not: "" } },
+        select: { customFieldId: true, entityId: true, value: true },
+      });
+      for (const v of values) {
+        if (!v.value?.trim()) continue;
+        const forLead = valuesByLead.get(v.entityId) ?? {};
+        forLead[v.customFieldId] = v.value;
+        valuesByLead.set(v.entityId, forLead);
+      }
+    }
+  }
+  // Only the custom fields that actually hold a value for one of these
+  // leads become columns — many orgs carry dozens of empty imported ones.
+  const usedFieldIds = new Set<string>();
+  for (const forLead of valuesByLead.values()) for (const id of Object.keys(forLead)) usedFieldIds.add(id);
+  const customFields = fields.filter(f => usedFieldIds.has(f.id));
+
+  const out = leads.map(l => ({
+    ...l,
+    assignedToName: l.assignedToId ? (nameById.get(l.assignedToId) ?? null) : null,
+    customValues: valuesByLead.get(l.id) ?? {},
+  }));
+
+  // Customer phone numbers leave the system here, so every download is
+  // recorded: who, which filters, how many rows.
+  const typeLabel = typeof where.leadType === "string" ? where.leadType.toLowerCase() + " " : "";
+  writeAuditLog({ organizationId: orgId, userId: req.userId, userEmail: req.userEmail, action: "CAR_LEADS_EXPORTED", resource: "CarLead", description: `Downloaded ${out.length} ${typeLabel}lead${out.length === 1 ? "" : "s"}`, metadata: { filters: req.query, count: out.length, truncated }, ipAddress: getIp(req as any) });
+
+  ok(res, { leads: out, customFields, total: out.length, truncated, maxRows: LEADS_EXPORT_MAX_ROWS });
 }
 
 // Shreya Cars: the listCarLeads restriction (only Owner sees everyone's
@@ -2280,7 +2351,11 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     // vehicle counts below ignore it.
     const dateRange = createdAtRange(req.query.createdFrom, req.query.createdTo);
     if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
-    const leadScope = { ...ownLeads, ...(dateRange ? { createdAt: dateRange } : {}) };
+    // "All salespeople" filter (assignedToId), same as listCarLeads, so an
+    // Owner picking one salesperson sees that person's tile counts. Spread
+    // before ownLeads so a login held to its own leads can't widen it.
+    const assignedToId = typeof req.query.assignedToId === "string" && req.query.assignedToId ? req.query.assignedToId : undefined;
+    const leadScope = { ...(assignedToId ? { assignedToId } : {}), ...ownLeads, ...(dateRange ? { createdAt: dateRange } : {}) };
 
     const [totalLeads, byStatus, buyerLeads, byStatusBuyer, sellerLeads, byStatusSeller, totalVehicles, inStock, sold, expiringSoonRows] = await Promise.all([
       db().carLead.count({ where: { organizationId: orgId, isDoNotCall: false, ...leadScope } }),
