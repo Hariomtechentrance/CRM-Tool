@@ -30,7 +30,7 @@ const ICON_MAP: Record<string, React.ElementType> = {
 const schema = z.object({
   name: z.string().min(2, "Organization name must be at least 2 characters"),
   businessType: z.string().optional(),
-  email: z.string().email("Invalid email").optional().or(z.literal("")),
+  email: z.string().trim().email("Enter a valid email address"),
   phone: z.string().refine(isOptPhone, "Invalid phone number").optional().or(z.literal("")),
   currency: z.string().optional(),
   country: z.string().optional(),
@@ -117,7 +117,7 @@ export default function CreateOrgPage() {
   const [selectedModules, setSelectedModules] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
-  const { register, handleSubmit, formState: { errors }, setValue, watch } = useForm<FormData>({
+  const { register, handleSubmit, formState: { errors }, setValue, watch, trigger } = useForm<FormData>({
     resolver: zodResolver(schema),
     defaultValues: { currency: "INR", country: "IN", businessType: "IMPORT_EXPORT" },
   });
@@ -134,6 +134,10 @@ export default function CreateOrgPage() {
     setSelectedModules((prev) =>
       prev.includes(key) ? (prev.length > 1 ? prev.filter((k) => k !== key) : prev) : [...prev, key]
     );
+  };
+
+  const continueToModules = async () => {
+    if (await trigger("email")) setStep(3);
   };
 
   const doSubmit = async (data: FormData) => {
@@ -264,7 +268,7 @@ export default function CreateOrgPage() {
           <div style={S.card}>
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div className="grid-r2" style={{ gap: 12 }}>
-                <Input label="Email" type="email" placeholder="info@company.com" leftIcon={<Mail style={{ width: 16, height: 16 }} />} error={errors.email?.message} {...register("email")} />
+                <Input label="Email *" type="email" placeholder="info@company.com" required leftIcon={<Mail style={{ width: 16, height: 16 }} />} error={errors.email?.message} {...register("email")} />
                 <Input
                   label="Phone" placeholder="+91 98765 43210" maxLength={15} onKeyDown={kPhone}
                   leftIcon={<Phone style={{ width: 16, height: 16 }} />} error={errors.phone?.message}
@@ -288,11 +292,11 @@ export default function CreateOrgPage() {
               </div>
               <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
                 <button type="button" onClick={() => setStep(1)} style={S.btnOut}>← Back</button>
-                <button type="button" onClick={() => setStep(3)} style={{ ...S.btnPri, flex: 1, width: "auto" }}>
+                <button type="button" onClick={continueToModules} style={{ ...S.btnPri, flex: 1, width: "auto" }}>
                   Continue →
                 </button>
               </div>
-              <button type="button" onClick={() => setStep(3)} style={{ background: "none", border: "none", color: "var(--text-ghost)", fontSize: 12, cursor: "pointer", textAlign: "center", padding: "3px 0" }}>
+              <button type="button" onClick={continueToModules} style={{ background: "none", border: "none", color: "var(--text-ghost)", fontSize: 12, cursor: "pointer", textAlign: "center", padding: "3px 0" }}>
                 Skip and choose modules
               </button>
             </div>

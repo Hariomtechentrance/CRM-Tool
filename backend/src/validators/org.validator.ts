@@ -10,7 +10,7 @@ const PINCODE_RE= /^[0-9]{6}$/;
 export const createOrgSchema = z.object({
   name: z.string().min(2, "Organization name must be at least 2 characters").max(200),
   businessType: z.nativeEnum(BusinessType).optional(),
-  email: z.string().email("Invalid email").optional().or(z.literal("")),
+  email: z.string().trim().email("A valid organization email is required"),
   phone: z.string().refine(v => !v || PHONE_RE.test(v), "Invalid phone number").optional(),
   address: z.string().optional(),
   city: z.string().max(100).optional(),

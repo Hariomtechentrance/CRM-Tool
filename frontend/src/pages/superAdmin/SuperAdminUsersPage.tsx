@@ -54,14 +54,9 @@ const ROLE_COLORS: Record<string, { bg: string; color: string }> = {
   VIEWER:     { bg: "#44444420", color: "#6b7280" },
 };
 
-const MODULE_LABEL: Record<string, string> = {
-  CRM: "CRM", INVENTORY: "Inventory", PURCHASE: "Purchase", STORE: "Store",
-  DISPATCH: "Dispatch", ACCOUNTS: "Accounts", POS: "POS", WAREHOUSE: "Warehouse",
-  HR: "HR", PROJECTS: "Projects", MARKETING: "Marketing", SUPPORT: "Support",
-  ECOMMERCE: "E-com", REPORTS: "Reports", IMPORT_EXPORT_SUITE: "Import/Export",
-  RETAIL_FASHION: "Retail", TELECALLING: "Telecalling", SERVICES: "Services",
-  STOCK_MARKET: "StockMkt", HEALTH: "Health",
-};
+const MODULE_LABEL: Record<string, string> = Object.fromEntries(
+  ALL_MODULES.map(({ key, label }) => [key, label]),
+);
 
 interface OrgInfo {
   id: string; name: string; slug: string;
@@ -256,7 +251,7 @@ export default function SuperAdminUsersPage() {
                           </div>
                           <div style={{ fontSize: 10, color: "var(--text-ghost)", display: "flex", alignItems: "center", gap: 3 }}>
                             <Package size={9} />
-                            {(org.enabledModules || []).length} / 20 modules
+                            {(org.enabledModules || []).length} / {ALL_MODULES.length} modules
                           </div>
                         </div>
                       )}
@@ -366,8 +361,9 @@ export default function SuperAdminUsersPage() {
                   <input style={S.input} value={createForm.name} onChange={e => setCreateForm(f => ({ ...f, name: e.target.value }))} placeholder="Jane Doe" />
                 </div>
                 <div style={{ marginBottom: 12 }}>
-                  <label style={S.label}>Email *</label>
+                  <label style={S.label}>{createForm.createOrg ? "Owner / Organization Email *" : "Email *"}</label>
                   <input style={S.input} type="email" value={createForm.email} onChange={e => setCreateForm(f => ({ ...f, email: e.target.value }))} placeholder="jane@company.com" />
+                  {createForm.createOrg && <p style={{ fontSize: 11, color: "var(--text-ghost)", margin: "4px 0 0" }}>Required for the owner login and used as the organization contact email.</p>}
                 </div>
                 <div style={{ marginBottom: 12 }}>
                   <label style={S.label}>Password (optional)</label>

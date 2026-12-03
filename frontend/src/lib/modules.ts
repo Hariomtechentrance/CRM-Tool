@@ -312,7 +312,7 @@ export const ALL_MODULES: ModuleDefinition[] = [
   {
     key: "CARS",
     label: "Car Resale",
-    description: "Buyer leads, sold-vehicle records and insurance renewal tracking for used-car resale.",
+    description: "Buyer and seller leads, pre-orders, vehicle records, warranty and insurance tracking, follow-ups, do-not-call controls and monthly reports.",
     href: "/cars",
     category: "industry",
     iconName: "Car",

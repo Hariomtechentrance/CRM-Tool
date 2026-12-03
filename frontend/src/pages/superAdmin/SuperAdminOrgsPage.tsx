@@ -4,6 +4,7 @@ import {
   Search, Eye, X, CheckCircle, XCircle, Package,
   ChevronDown, ChevronUp, Save, ToggleLeft, ToggleRight, Users,
 } from "lucide-react";
+import { ALL_MODULES } from "@/lib/modules";
 
 const S = {
   page:        { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -38,30 +39,6 @@ const ROLE_COLORS: Record<string, { bg: string; color: string }> = {
   ACCOUNTANT: { bg: "#ec489920", color: "#f472b6" },
   VIEWER:     { bg: "#44444420", color: "#6b7280" },
 };
-
-const ALL_MODULES = [
-  { key: "CRM",                 label: "CRM",            desc: "Customers & suppliers" },
-  { key: "INVENTORY",           label: "Inventory",      desc: "Products & stock" },
-  { key: "PURCHASE",            label: "Purchase",       desc: "Purchase orders" },
-  { key: "STORE",               label: "Store",          desc: "Store management" },
-  { key: "DISPATCH",            label: "Dispatch",       desc: "Sales orders & dispatch" },
-  { key: "ACCOUNTS",            label: "Accounts",       desc: "Invoicing & payments" },
-  { key: "POS",                 label: "POS",            desc: "Point of sale" },
-  { key: "WAREHOUSE",           label: "Warehouse",      desc: "Warehouse management" },
-  { key: "HR",                  label: "HR",             desc: "Employees & payroll" },
-  { key: "PROJECTS",            label: "Projects",       desc: "IT & project tracking" },
-  { key: "MARKETING",           label: "Marketing",      desc: "Leads & campaigns" },
-  { key: "SUPPORT",             label: "Support",        desc: "Help desk & tickets" },
-  { key: "ECOMMERCE",           label: "E-commerce",     desc: "Online store" },
-  { key: "REPORTS",             label: "Reports",        desc: "Analytics & reporting" },
-  { key: "IMPORT_EXPORT_SUITE", label: "Import/Export",  desc: "Trade documentation" },
-  { key: "RETAIL_FASHION",      label: "Retail/Fashion", desc: "Retail & fashion ops" },
-  { key: "TELECALLING",         label: "Tele-calling",   desc: "Call center operations" },
-  { key: "SERVICES",            label: "Services",       desc: "Service catalog & contracts" },
-  { key: "STOCK_MARKET",        label: "Stock Market",   desc: "Advisory & trade calls" },
-  { key: "HEALTH",              label: "Health",         desc: "Clinic & patient management" },
-  { key: "CARS",                label: "Car Resale",     desc: "Buyer leads, vehicles & insurance renewals" },
-];
 
 interface OrgOwner {
   id: string; name: string; email: string;
@@ -477,7 +454,7 @@ export default function SuperAdminOrgsPage() {
                             <div style={{ width: 8, height: 8, borderRadius: "50%", background: enabled ? "#6366f1" : "#44445a", flexShrink: 0, transition: "background 0.12s" }} />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontSize: 12, fontWeight: 600, color: enabled ? "var(--text-primary)" : "var(--text-ghost)" }}>{mod.label}</div>
-                              <div style={{ fontSize: 10, color: "var(--text-ghost)", marginTop: 1 }}>{mod.desc}</div>
+                              <div style={{ fontSize: 10, color: "var(--text-ghost)", marginTop: 1 }}>{mod.description}</div>
                             </div>
                             <div style={{ fontSize: 10, fontWeight: 700, color: enabled ? "#10b981" : "#ef4444", flexShrink: 0 }}>
                               {enabled ? "ON" : "OFF"}

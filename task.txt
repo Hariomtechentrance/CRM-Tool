@@ -1,0 +1,136 @@
+BusinessOS (CRM-Tool) — Pending Tasks
+Last updated: 2026-10-29
+
+===========================================================
+1. WHATSAPP BUSINESS MESSAGING
+===========================================================
+
+[ ] Add WHATSAPP_APP_SECRET to Render (flowcrm-backend env vars)
+    - Meta App Dashboard -> Settings -> Basic -> App Secret
+    - Without this, the webhook signature check stays in "warn but allow"
+      mode (code deployed, not yet enforced)
+
+[ ] Add WHATSAPP_VERIFY_TOKEN to Render (any string you choose)
+    - Then re-enter the SAME string in Meta's WhatsApp -> Configuration ->
+      Webhook -> Verify Token field, click "Verify and Save"
+
+[ ] Build proper client-facing WhatsApp connect flow (Meta Embedded Signup)
+    - Decided direction: one-click signup (client clicks Connect -> FB
+      login popup -> picks their business/number -> done), replacing
+      today's manual "paste Phone Number ID + Access Token" form
+    - Blocked on YOU first:
+        [ ] Create/confirm Deployra's own Meta Business Account
+        [ ] Create Deployra's own Meta App (Business type)
+        [ ] Configure WhatsApp Embedded Signup on that app (get a
+            Configuration ID)
+        [ ] Request Advanced Access for whatsapp_business_management +
+            whatsapp_business_messaging (App Review) -- needs Business
+            Verification too; takes days-to-weeks once submitted, start
+            this early
+        [ ] Send me: App ID, Configuration ID, confirmation Advanced
+            Access was requested
+    - Then my side: build the FB login button + backend OAuth/token
+      exchange + wire into per-org WhatsAppConfig
+    - Optional: I can draft the App Review use-case explanation text
+      whenever you want it
+
+[ ] Shreya Cars' own WhatsApp still isn't actually connected yet
+    - Last attempt failed ("Invalid OAuth access token") -- an email got
+      typed into the Phone Number ID field by mistake
+    - Needs either: manual Meta Cloud API setup (guide already given in
+      conversation) done properly, OR wait for Embedded Signup above
+
+
+===========================================================
+2. SECURITY / DEPENDENCY FOLLOW-UPS (from 2026-10-29 audit)
+===========================================================
+
+[ ] Confirm REDIS_URL is actually set in Render for flowcrm-backend
+    - If unset, several things silently degrade to per-process-only state
+      under cluster mode: module-access cache invalidation, rate-limit
+      backstops, the refresh-token-rotation fix (could let the old
+      "logged out on mobile" bug creep back intermittently)
+
+[ ] Backend dependency vulnerabilities -- only zod was fixed so far
+    (manually, since `npm audit fix` keeps crashing with a local npm
+    tooling bug: "Cannot read properties of null (reading 'edgesOut')")
+    Still open: body-parser, multer, compression, follow-redirects,
+    node-forge (all moderate/high, mostly DoS-class, not data-leak class)
+    - Try `npm audit fix` again after upgrading npm itself, or bump each
+      package individually the way zod was done
+
+[ ] Frontend dependency vulnerabilities -- only zod was fixed; vite is
+    blocked by the same npm bug (low real risk -- its issues are all
+    about the dev server, which never runs in production)
+    Still open: follow-redirects, source-map-js, undici, vite,
+    @firebase/firestore-compat
+    - xlsx has prototype-pollution/ReDoS advisories with NO fix
+      available upstream -- worth a dedicated look eventually (sandbox
+      the import/export flow, or evaluate replacing the library)
+
+[ ] nodemailer -- carries a newer advisory specifically about
+    cross-tenant SMTP credential disclosure (relevant since this app is
+    multi-tenant). Needs a reviewed major-version bump (8.x -> 10.2.1),
+    not a blind auto-fix.
+
+[ ] Product/infra decisions still open from the Aug 2026 security audit
+    (not quick code fixes -- need your sign-off):
+    - Mandatory 2FA for OWNER/ADMIN (currently opt-in) + backup/recovery
+      codes
+    - RBAC_ENFORCE=false still -- permission matrix is report-only;
+      ~58 of 72 route files still have no requirePermission wired in
+    - Infra hardening: private DB/Redis, WAF, secrets manager, DB
+      least-privilege user, at-rest encryption, tested backup restores,
+      defined DR RPO/RTO
+    - claim-super-admin bootstrap path still allows a lone member to
+      self-promote to OWNER if an org has no active OWNER/ADMIN
+      (intentional bootstrap, rate-limited + audited, but worth a look)
+    - CORS allows no-Origin + credentials (by design for Bearer-token
+      clients; revisit if that assumption changes)
+    - Password hashing is bcrypt(12); Argon2id suggested as an optional
+      upgrade, not urgent
+
+[ ] Neon production database is still on the free plan -- already had
+    one prior data-loss incident on the old free-tier project (rebuilt
+    2026-09-04). Needs a paid plan before this is truly safe long-term.
+
+[ ] Render is still on the free tier -- causes the daily cold-start
+    login error ("server may be starting up"). Keep-alive pingers are a
+    band-aid; the real fix is a paid Render plan.
+
+
+===========================================================
+3. CARS MODULE -- CLEANUP / FOLLOW-UP
+===========================================================
+
+[ ] Confirm whether you've actually removed the 4 old Shreya Cars
+    section-only logins via the new "Remove Member" button in
+    Settings -> Team (buyer-section@, seller-section@,
+    vehicles-insurance-section@shreyacars.local, and sales1@gmail.com /
+    Bhavana) -- this was the whole point of creating
+    buyer-seller-section@shreyacars.local as the replacement
+
+[ ] Dhruv Sali's Cars access was never explicitly confirmed/granted --
+    check Settings -> Team and grant whichever Cars section(s) he
+    actually needs
+
+[ ] Pre-order section currently has NO staff access granted anywhere --
+    only the OWNER login sees it automatically. Go to Settings -> Team
+    and tick "Car Resale -- Pre-order" for whichever staff should handle
+    it (the checkbox exists now; it didn't before this session's fix)
+
+[ ] You haven't yet clicked through the newer Cars features yourself in
+    the real browser (Pre-order tab, Converted button, Assign To quick-add,
+    phone/name validation, Car Dekho source) -- everything was verified
+    via direct API calls + automated build/test checks, not a manual
+    UI walkthrough
+
+
+===========================================================
+4. GENERAL / NO ACTIVE OWNER YET
+===========================================================
+
+[ ] No automated test suite covers the frontend at all (backend has 65
+    tests; frontend has none)
+[ ] WhatsApp App Review use-case write-up -- offered, not started
+      (depends on item 1 above being ready)
