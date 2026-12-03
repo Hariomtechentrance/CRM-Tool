@@ -3897,8 +3897,13 @@ export default function CarsPage() {
             </div>
           )}
           <div style={{ ...S.card, borderColor: "rgba(239,68,68,0.35)", background: "rgba(239,68,68,0.06)", marginBottom: 16 }}>
-            <div className="flex items-center gap-2 mb-3" style={{ color: "#f87171", fontWeight: 700, fontSize: 13 }}>
+            <div className="flex items-center gap-2 mb-3 flex-wrap" style={{ color: "#f87171", fontWeight: 700, fontSize: 13 }}>
               <ShieldAlert size={15} /> {insuranceFrom || insuranceTo ? "Insurance Due — Custom Range" : "Insurance Due Within 30 Days"}
+              {/* Exact match count for the current range (overdue + upcoming), from the
+                  server's real total, not the length of the list below, which is capped. */}
+              <span style={{ marginLeft: "auto", fontSize: 13, fontWeight: 700 }}>
+                Total: {insuranceTotals.total.toLocaleString("en-IN")} vehicle{insuranceTotals.total === 1 ? "" : "s"}
+              </span>
             </div>
             <div className="flex items-center gap-2 mb-3 flex-wrap">
               <span style={{ fontSize: 11, color: "var(--text-ghost)" }}>Expired/due from</span>
