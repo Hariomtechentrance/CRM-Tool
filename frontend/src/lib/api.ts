@@ -148,6 +148,24 @@ api.interceptors.response.use(
     if (error.response?.status === 401 && !original._retry && !isAuthRoute) {
       original._retry = true;
 
+      // The expired token travels on this request's own headers. Retrying
+      // `original` re-runs the request interceptor, which only adds a header
+      // when none is set — so the old token was re-sent on every retry and,
+      // because the backend reads the header before the cookie, a successful
+      // refresh still ended in "Invalid or expired token". Strip it so the
+      // retry picks up whatever token is current.
+      const sentAuth = original.headers.get("Authorization");
+      original.headers.delete("Authorization");
+      const current = useAuthStore.getState().accessToken;
+      if (typeof sentAuth === "string" && current) {
+        // Another request already refreshed while this one was in flight.
+        if (sentAuth !== `Bearer ${current}`) return api(original);
+        // This tab's in-memory token is the dead one: forget it, so a retry
+        // after another tab's refresh falls back to the shared (fresh) cookie
+        // instead of re-sending it. performRefresh() stores the new one.
+        useAuthStore.setState({ accessToken: null });
+      }
+
       if (isRefreshing) {
         return new Promise((resolve, reject) => subscribeRefresh((ok) => {
           if (ok) resolve(api(original));

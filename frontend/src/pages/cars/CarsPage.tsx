@@ -474,15 +474,45 @@ function InsuranceFields({ value, onChange }: { value: InsuranceFormState; onCha
   );
 }
 
+type AssigneeLoadState = "loading" | "ready" | "error";
+
+// Both lists behind the Assign To dropdown. Failures are reported, not
+// swallowed: a failed load used to leave the dropdown showing only
+// "Unassigned" with no sign anything had gone wrong. Partial results are
+// kept, so one failing list doesn't hide the other.
+async function fetchAssigneeOptions(): Promise<{ employees: Employee[] | null; labels: string[] | null; failed: boolean }> {
+  const [dir, lab] = await Promise.allSettled([api.get("/organizations/current/directory"), api.get("/cars/assignee-labels")]);
+  return {
+    employees: dir.status === "fulfilled" ? (dir.value.data.data ?? []) : null,
+    labels: lab.status === "fulfilled" ? (lab.value.data.data ?? []) : null,
+    failed: dir.status === "rejected" || lab.status === "rejected",
+  };
+}
+
+// Loads both lists into a form's state (initial load and the Retry link).
+// Module-level, so effects can call it without listing it as a dependency.
+function loadAssigneeOptions(set: { employees: (e: Employee[]) => void; labels: (l: string[]) => void; state: (s: AssigneeLoadState) => void }): void {
+  fetchAssigneeOptions().then((r) => {
+    if (r.employees) set.employees(r.employees);
+    if (r.labels) set.labels(r.labels);
+    set.state(r.failed ? "error" : "ready");
+  });
+}
+
 // "Assign To" / "Handled By" — a real Employee (assignedToId) or a quick-add
 // cosmetic name (assignedToLabel) kept on the org itself, see
 // Organization.carsAssigneeLabels. The two are mutually exclusive, so this
 // renders as one dropdown with a small "+ Add name" escape hatch below it
 // rather than two separate controls.
-function AssignToSelect({ assignedToId, assignedToLabel, employees, labels, onChange, onAddLabel }: {
+//
+// `loadState` is optional (AddVehicleModal gets its list from the parent):
+// when given, a failed load says so with a Retry instead of silently leaving
+// only "Unassigned", and a genuinely empty list says where salespeople come from.
+function AssignToSelect({ assignedToId, assignedToLabel, employees, labels, onChange, onAddLabel, loadState, onRetry }: {
   assignedToId?: string; assignedToLabel?: string; employees: Employee[]; labels: string[];
   onChange: (next: { assignedToId?: string; assignedToLabel?: string }) => void;
   onAddLabel: (name: string) => Promise<void>;
+  loadState?: AssigneeLoadState; onRetry?: () => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState("");
@@ -514,6 +544,16 @@ function AssignToSelect({ assignedToId, assignedToLabel, employees, labels, onCh
         {employees.map(emp => <option key={emp.id} value={`emp:${emp.id}`}>{emp.name}</option>)}
         {labels.map(name => <option key={name} value={`label:${name}`}>{name}</option>)}
       </select>
+      {loadState === "error" ? (
+        <p style={{ color: "#f87171", fontSize: 11, margin: "4px 0 0" }}>
+          Couldn&apos;t load the salesperson list.{" "}
+          {onRetry && <button type="button" onClick={onRetry} style={{ background: "none", border: "none", color: "#38bdf8", fontSize: 11, cursor: "pointer", padding: 0, textDecoration: "underline" }}>Retry</button>}
+        </p>
+      ) : loadState === "ready" && employees.length === 0 && labels.length === 0 ? (
+        <p style={{ color: "#94a3b8", fontSize: 11, margin: "4px 0 0" }}>
+          No active salespeople found. Add your team as Active employees in HR, or use &quot;+ Add name&quot;.
+        </p>
+      ) : null}
       {adding ? (
         <div className="flex gap-1" style={{ marginTop: 6 }}>
           <input style={{ ...S.inp, flex: 1, fontSize: 12, padding: "5px 8px" }} placeholder="Type a name…" autoFocus
@@ -670,6 +710,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
   const [err, setErr] = useState("");
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [assigneeLabels, setAssigneeLabels] = useState<string[]>([]);
+  const [assigneeLoad, setAssigneeLoad] = useState<AssigneeLoadState>("loading");
   const [sourceLabels, setSourceLabels] = useState<string[]>([]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const { activeOrg, user } = useAuthStore();
@@ -692,10 +733,14 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
   const [showDelivery, setShowDelivery] = useState(false);
 
   useEffect(() => {
-    api.get("/organizations/current/directory").then(r => setEmployees(r.data.data ?? [])).catch(() => {});
-    api.get("/cars/assignee-labels").then(r => setAssigneeLabels(r.data.data ?? [])).catch(() => {});
+    loadAssigneeOptions({ employees: setEmployees, labels: setAssigneeLabels, state: setAssigneeLoad });
     api.get("/cars/source-labels").then(r => setSourceLabels(r.data.data ?? [])).catch(() => {});
   }, []);
+
+  function retryAssignees() {
+    setAssigneeLoad("loading");
+    loadAssigneeOptions({ employees: setEmployees, labels: setAssigneeLabels, state: setAssigneeLoad });
+  }
 
   async function addAssigneeLabel(name: string) {
     const r = await api.post("/cars/assignee-labels", { name });
@@ -968,6 +1013,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
             {canReassign ? (
               <AssignToSelect assignedToId={form.assignedToId} assignedToLabel={form.assignedToLabel}
                 employees={employees} labels={assigneeLabels} onAddLabel={addAssigneeLabel}
+                loadState={assigneeLoad} onRetry={retryAssignees}
                 onChange={next => setForm({ ...form, assignedToId: next.assignedToId ?? "", assignedToLabel: next.assignedToLabel ?? "" })} />
             ) : !lead ? (
               <div style={{ ...S.inp, width: "100%", color: "var(--text-ghost)" }}>
@@ -2106,14 +2152,19 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
   });
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [assigneeLabels, setAssigneeLabels] = useState<string[]>([]);
+  const [assigneeLoad, setAssigneeLoad] = useState<AssigneeLoadState>("loading");
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    api.get("/organizations/current/directory").then(r => setEmployees(r.data.data ?? [])).catch(() => {});
-    api.get("/cars/assignee-labels").then(r => setAssigneeLabels(r.data.data ?? [])).catch(() => {});
+    loadAssigneeOptions({ employees: setEmployees, labels: setAssigneeLabels, state: setAssigneeLoad });
   }, []);
+
+  function retryAssignees() {
+    setAssigneeLoad("loading");
+    loadAssigneeOptions({ employees: setEmployees, labels: setAssigneeLabels, state: setAssigneeLoad });
+  }
 
   async function addAssigneeLabel(name: string) {
     const r = await api.post("/cars/assignee-labels", { name });
@@ -2208,6 +2259,7 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
             <label style={S.label}>Assign To</label>
             <AssignToSelect assignedToId={form.assignedToId} assignedToLabel={form.assignedToLabel}
               employees={employees} labels={assigneeLabels} onAddLabel={addAssigneeLabel}
+              loadState={assigneeLoad} onRetry={retryAssignees}
               onChange={next => setForm({ ...form, assignedToId: next.assignedToId ?? "", assignedToLabel: next.assignedToLabel ?? "" })} />
           </div>
           <div className="sm:col-span-2"><label style={S.label}>Notes</label><textarea style={{ ...S.inp, width: "100%", minHeight: 60, resize: "vertical" } as React.CSSProperties} value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} /></div>
