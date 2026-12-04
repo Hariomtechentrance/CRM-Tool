@@ -25,8 +25,12 @@ export const createOrgSchema = z.object({
   enabledModules: z.array(z.string()).optional().default([]),
 });
 
-// partial() but without default on enabledModules — prevents clearing modules on profile save
-export const updateOrgSchema = createOrgSchema.omit({ enabledModules: true }).partial().extend({
+// partial() but without default on enabledModules — prevents clearing modules on profile save.
+// Email is required only when an org is created: existing orgs may have none, and the
+// Settings / Admin Settings pages send `email: ""` for them on every save, so a blank
+// email must stay valid here (a malformed one is still rejected).
+export const updateOrgSchema = createOrgSchema.omit({ enabledModules: true, email: true }).partial().extend({
+  email: z.string().trim().refine(v => v === "" || z.string().email().safeParse(v).success, "Enter a valid email address").optional(),
   enabledModules: z.array(z.string()).optional(),
 });
 

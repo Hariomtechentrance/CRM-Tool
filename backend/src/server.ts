@@ -378,6 +378,9 @@ app.get("/api/health", async (_req, res) => {
       circuitBreaker: dbBreaker.getState(),
       timestamp: new Date().toISOString(),
       app: "BusinessOS API",
+      // Commit this instance was built from (Render sets RENDER_GIT_COMMIT), so a
+      // deploy can be confirmed from outside without logging in. The repo is public.
+      commit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
     });
   } catch (err) {
     dbBreaker.fail();
