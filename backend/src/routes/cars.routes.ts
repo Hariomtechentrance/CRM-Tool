@@ -9,7 +9,7 @@ import {
   listVehicles, getVehicle, createVehicle, updateVehicle, bulkImportVehicles,
   addInsurance, updateInsurance, listExpiringInsurance, listInsuranceFollowUps,
   listInsuranceActivities, addInsuranceActivity,
-  getCarsStats, getSalesReport, getMonthlyLeadReport, listWarranties,
+  getCarsStats, getSalesReport, getMonthlyLeadReport, getCarsReportSummary, listWarranties,
   listHistoricalStats, bulkImportHistoricalStats, deleteHistoricalStat,
   listCarsAssigneeLabels, addCarsAssigneeLabel,
   listCarsSourceLabels, addCarsSourceLabel,
@@ -29,6 +29,7 @@ router.use(authenticate, requireOrgContext);
 router.get("/stats",                 requireAnyCarsSection(), getCarsStats);
 router.get("/sales-report",          requireAnyCarsSection(), getSalesReport);
 router.get("/leads/monthly-report",  requireAnyCarsSection(), getMonthlyLeadReport);
+router.get("/reports/summary",      requireAnyCarsSection(), getCarsReportSummary);
 router.get("/assignee-labels",       requireAnyCarsSection(), listCarsAssigneeLabels);
 router.post("/assignee-labels",      requireAnyCarsSection(), addCarsAssigneeLabel);
 router.get("/source-labels",         requireAnyCarsSection(), listCarsSourceLabels);

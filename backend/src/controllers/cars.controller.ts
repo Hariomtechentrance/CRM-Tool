@@ -6,7 +6,7 @@ import { ok, created, badRequest, notFound, forbidden, serverError, conflict } f
 import { assertCarsSection, hasCarsSectionAccess, hasAnyCarsSectionAccess, CarsSection } from "../middleware/requireModuleAccess";
 import { bustCache } from "../middleware/cacheMiddleware";
 import { writeAuditLog, getIp } from "../utils/auditLog";
-import { isShreyaCarsOrgId } from "../utils/shreyaCarsOrg";
+import { isShreyaCarsOrgId, isShreyaCarsNonAdmin } from "../utils/shreyaCarsOrg";
 import { getEmployeeIdForUser } from "../utils/employeeLookup";
 import { MemberRole, Prisma } from "@prisma/client";
 
@@ -103,6 +103,19 @@ async function contactedWhere(orgId: string): Promise<Record<string, unknown>> {
   const ids = contacted.map((value: { entityId: string }) => value.entityId);
   where.id = { in: ids };
   return where;
+}
+
+// Shreya Cars: importing, exporting (CSV templates are client-side, but the
+// Download Leads export, every bulk import and the historical-data import
+// are server calls) and the Reports tab are admin-only: the Owner/Admin
+// login. Other orgs keep them for every login, unchanged. Returns true when
+// the caller may go on; otherwise it has already answered 403.
+async function assertCarsAdminTools(req: OrgRequest, res: Response): Promise<boolean> {
+  if (await isShreyaCarsNonAdmin(req.organizationId!, req.memberRole)) {
+    forbidden(res, "Only the admin login can use import, export, downloads and reports.");
+    return false;
+  }
+  return true;
 }
 
 // Call-outcome stages that don't move the deal forward — per the client's
@@ -351,7 +364,8 @@ export function listCarLeads(req: OrgRequest, res: Response): Promise<void> {
 // access logic as the list (status/stage/salesperson/date/search, section
 // access, Shreya Cars own-leads scope), so the file always matches what the
 // user is looking at — just every matching row instead of one 50-row page.
-export function exportCarLeads(req: OrgRequest, res: Response): Promise<void> {
+export async function exportCarLeads(req: OrgRequest, res: Response): Promise<void> {
+  if (!(await assertCarsAdminTools(req, res))) return;
   return queryCarLeads(req, res, "export");
 }
 
@@ -1142,6 +1156,7 @@ async function ensureStandardCarCustomFields(orgId: string): Promise<void> {
 
 export async function bulkImportCarLeads(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const { leads: rawLeads, assignedToId, leadType: rawLeadType } = req.body;
     const leadType = rawLeadType === "SELLER" ? "SELLER" : "BUYER";
     if (!(await assertCarsSection(req, res, leadType as CarsSection))) return;
@@ -1760,6 +1775,7 @@ const INS_TYPE_MAP: Record<string, string> = {
 // owner) and, when insurance columns are present, one VehicleInsurance too.
 export async function bulkImportVehicles(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const { vehicles: rawRows, assignedToId } = req.body;
     if (!Array.isArray(rawRows) || rawRows.length === 0) { badRequest(res, "vehicles array is required"); return; }
     if (rawRows.length > 5000) { badRequest(res, "Max 5000 rows per import — split larger files into multiple batches"); return; }
@@ -2155,63 +2171,91 @@ export async function getSalesReport(req: OrgRequest, res: Response): Promise<vo
   } catch (e) { serverError(res, e); }
 }
 
-// Month-by-month lead funnel — mirrors the client's own tracking sheet
-// (enquiries by source, by status, test drives done, conversion %).
+// Reports tab (admin-only for Shreya Cars) — month-by-month lead funnel
+// (enquiries by source and status, test drives, conversions), mirroring the
+// client's own tracking sheet. Optional filters: leadType=BUYER|SELLER,
+// assignedToId, and a period createdFrom/createdTo (ISO instants from the
+// browser, same as the lead lists' enquiry-date filter). Months are bucketed
+// in the viewer's time zone (tz, an IANA name, default Asia/Kolkata), so a
+// lead enquired just after midnight on the 1st lands in that month and the
+// counts match the Buyer/Seller tabs. DND leads are left out, as in the lead
+// tiles. Without a period it covers the last `months` months (default 12).
+const REPORT_TZ_RE = /^[A-Za-z]+(?:\/[A-Za-z0-9_+-]+){0,2}$/;
+const REPORT_MAX_MONTHS = 60;
+
+function reportTimeZone(raw: unknown): string {
+  const tz = typeof raw === "string" && raw.length <= 64 && REPORT_TZ_RE.test(raw) ? raw : "Asia/Kolkata";
+  try { new Intl.DateTimeFormat("en-CA", { timeZone: tz }); return tz; } catch { return "Asia/Kolkata"; }
+}
+
+// "YYYY-MM" of an instant as seen in `tz`.
+function monthKeyIn(date: Date, tz: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit" }).formatToParts(date);
+  return `${parts.find(p => p.type === "year")?.value}-${parts.find(p => p.type === "month")?.value}`;
+}
+
 export async function getMonthlyLeadReport(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const orgId = req.organizationId!;
-    const months = Math.min(parseInt((req.query.months as string) || "12"), 24);
+    const q = req.query as Record<string, string | undefined>;
+    const tz = reportTimeZone(q.tz);
+    const leadType = q.leadType === "BUYER" || q.leadType === "SELLER" ? q.leadType : undefined;
+    if (leadType && !(await assertCarsSection(req, res, leadType as CarsSection))) return;
+    const dateRange = createdAtRange(q.createdFrom, q.createdTo);
+    if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
 
-    const rangeStart = new Date();
-    rangeStart.setMonth(rangeStart.getMonth() - (months - 1));
-    rangeStart.setDate(1);
-    rangeStart.setHours(0, 0, 0, 0);
-
-    // A login held to its own leads gets a report of just those — and none
-    // of the historical rows, which are org-wide pre-software totals.
+    // A login held to its own leads (other orgs' non-owner logins can still
+    // open Reports) only ever gets its own numbers, whatever it asks for.
     const ownLeads = await shreyaCarsOwnLeadsScope(req);
-    const ownLeadsSql = ownLeads ? Prisma.sql`AND "assignedToId" = ${ownLeads.assignedToId}` : Prisma.empty;
-    const historical = ownLeads ? [] : await db().carHistoricalStat.findMany({ where: { organizationId: orgId }, orderBy: { month: "asc" } });
+    const assignedToId = ownLeads?.assignedToId ?? (q.assignedToId || undefined);
 
-    // Historical months can reach further back than the default rolling
-    // window (e.g. a client's pre-software tracking sheet) — extend the
-    // range to cover the earliest one instead of silently dropping it.
-    if (historical.length > 0) {
-      const earliest = historical[0].month; // "YYYY-MM", sorted ascending
-      const [ey, em] = earliest.split("-").map(Number);
-      const earliestDate = new Date(ey, em - 1, 1);
-      if (earliestDate < rangeStart) rangeStart.setTime(earliestDate.getTime());
+    let rangeStart: Date;
+    if (dateRange?.gte) {
+      rangeStart = dateRange.gte;
+    } else {
+      const months = Math.min(parseInt(q.months || "12") || 12, 24);
+      rangeStart = new Date();
+      rangeStart.setMonth(rangeStart.getMonth() - (months - 1));
+      rangeStart.setDate(1);
+      rangeStart.setHours(0, 0, 0, 0);
     }
-    const now = new Date();
-    const totalMonths = Math.max(months, (now.getFullYear() - rangeStart.getFullYear()) * 12 + (now.getMonth() - rangeStart.getMonth()) + 1);
+    const rangeEnd = dateRange?.lt;
 
-    // Grouped by Postgres (month + source, month + status) instead of
-    // pulling every buyer/seller lead in the window into Node to hand-bucket
-    // in JS. Already date-range bounded before this fix, so lower severity
-    // than the other instances in this file — but still 3 small grouped
-    // aggregate queries instead of 1 findMany whose size grows with however
-    // many leads this org has had in the last `months` (up to 24) months.
+    // Historical rows are org-wide pre-software buyer-enquiry totals: only
+    // meaningful in the unfiltered, rolling view.
+    const useHistorical = !assignedToId && leadType !== "SELLER" && !dateRange;
+    const historical = useHistorical ? await db().carHistoricalStat.findMany({ where: { organizationId: orgId }, orderBy: { month: "asc" } }) : [];
+    if (historical.length > 0) {
+      const [ey, em] = historical[0].month.split("-").map(Number);
+      const earliestDate = new Date(ey, em - 1, 1);
+      if (earliestDate < rangeStart) rangeStart = earliestDate;
+    }
+
+    const conds = [
+      Prisma.sql`"organizationId" = ${orgId}`,
+      Prisma.sql`"isDoNotCall" = false`,
+      Prisma.sql`"createdAt" >= ${rangeStart}`,
+      ...(rangeEnd ? [Prisma.sql`"createdAt" < ${rangeEnd}`] : []),
+      ...(leadType ? [Prisma.sql`"leadType"::text = ${leadType}`] : []),
+      ...(assignedToId ? [Prisma.sql`"assignedToId" = ${assignedToId}`] : []),
+    ];
+    const leadsInRange = Prisma.sql`
+      SELECT TO_CHAR(("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${tz}, 'YYYY-MM') AS month_key,
+        "source"::text AS source, "status"::text AS status, "testDriveDone", "leadStage"::text AS lead_stage
+      FROM "CarLead" WHERE ${Prisma.join(conds, " AND ")}`;
+
+    // Test drives: the "Test Drive Done" tick-box, or a lead moved to the
+    // "TD Done" stage (staff mostly record it through the stage).
     const [totalsRows, bySourceRows, byStatusRows] = await Promise.all([
       prisma.$queryRaw<{ month_key: string; total: bigint; test_drives: bigint }[]>`
-        SELECT TO_CHAR(DATE_TRUNC('month', "createdAt"), 'YYYY-MM') AS month_key,
-          COUNT(*) AS total,
-          COUNT(*) FILTER (WHERE "testDriveDone") AS test_drives
-        FROM "CarLead"
-        WHERE "organizationId" = ${orgId} AND "createdAt" >= ${rangeStart} ${ownLeadsSql}
-        GROUP BY DATE_TRUNC('month', "createdAt")
-      `,
+        SELECT month_key, COUNT(*) AS total,
+          COUNT(*) FILTER (WHERE "testDriveDone" OR lead_stage = 'TEST_DRIVE_DONE') AS test_drives
+        FROM (${leadsInRange}) t GROUP BY month_key`,
       prisma.$queryRaw<{ month_key: string; source: string; count: bigint }[]>`
-        SELECT TO_CHAR(DATE_TRUNC('month', "createdAt"), 'YYYY-MM') AS month_key, "source", COUNT(*) AS count
-        FROM "CarLead"
-        WHERE "organizationId" = ${orgId} AND "createdAt" >= ${rangeStart} ${ownLeadsSql}
-        GROUP BY DATE_TRUNC('month', "createdAt"), "source"
-      `,
+        SELECT month_key, source, COUNT(*) AS count FROM (${leadsInRange}) t GROUP BY month_key, source`,
       prisma.$queryRaw<{ month_key: string; status: string; count: bigint }[]>`
-        SELECT TO_CHAR(DATE_TRUNC('month', "createdAt"), 'YYYY-MM') AS month_key, "status", COUNT(*) AS count
-        FROM "CarLead"
-        WHERE "organizationId" = ${orgId} AND "createdAt" >= ${rangeStart} ${ownLeadsSql}
-        GROUP BY DATE_TRUNC('month', "createdAt"), "status"
-      `,
+        SELECT month_key, status, COUNT(*) AS count FROM (${leadsInRange}) t GROUP BY month_key, status`,
     ]);
     const totalsByMonth = new Map(totalsRows.map((r) => [r.month_key, r]));
     const bySourceByMonth = new Map<string, Record<string, number>>();
@@ -2227,11 +2271,21 @@ export async function getMonthlyLeadReport(req: OrgRequest, res: Response): Prom
       byStatusByMonth.set(r.month_key, m);
     }
 
-    // Build one bucket per month, oldest first, even if empty.
+    // One bucket per month between the range's first and last month (in tz),
+    // oldest first, even if empty.
+    const lastKey = monthKeyIn(rangeEnd ? new Date(rangeEnd.getTime() - 1) : new Date(), tz);
+    let [y, m] = monthKeyIn(rangeStart, tz).split("-").map(Number);
+    const keys: string[] = [];
+    for (let i = 0; i < 600; i++) {
+      const key = `${y}-${String(m).padStart(2, "0")}`;
+      if (key > lastKey) break;
+      keys.push(key);
+      m += 1; if (m > 12) { m = 1; y += 1; }
+    }
+    const monthKeys = keys.slice(-REPORT_MAX_MONTHS);
+
     const buckets: Record<string, { month: string; totalEnquiries: number; bySource: Record<string, number>; byStatus: Record<string, number>; testDrivesDone: number; converted: number; salesBySource?: Record<string, number>; isHistorical?: boolean }> = {};
-    for (let i = 0; i < totalMonths; i++) {
-      const d = new Date(rangeStart); d.setMonth(d.getMonth() + i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    for (const key of monthKeys) {
       const t = totalsByMonth.get(key);
       const byStatus = byStatusByMonth.get(key) ?? {};
       buckets[key] = {
@@ -2267,7 +2321,94 @@ export async function getMonthlyLeadReport(req: OrgRequest, res: Response): Prom
         conversionRate: b.totalEnquiries > 0 ? Math.round((b.converted / b.totalEnquiries) * 100) : 0,
       }));
 
-    ok(res, { months: rows });
+    ok(res, { months: rows, timeZone: tz });
+  } catch (e) { serverError(res, e); }
+}
+
+// Reports tab — insurance and sales for a period (from/to: ISO instants from
+// the browser; both optional, missing = open-ended).
+//
+// Renewals: there's no explicit "renewed" marker (Renewed By / Source are
+// never filled in), and staff renew two ways — adding a new policy, or
+// editing an imported one (a 29-Sep import record, a Dec-23 placeholder) to
+// the new insurer and expiry. A renewal is a policy with an insurer that runs
+// at least 6 months past the moment it was renewed, where that moment is:
+//   - a policy staff added: when it was added (counted once, even if it's
+//     edited later for a reminder);
+//   - an imported record (created with its vehicle — an import or a new
+//     sale — or in a burst of 20+ in one minute): when staff edited it,
+//     unless it still has the import's own dates (start = expiry − 1 year,
+//     starting well before the edit), i.e. only a reminder was added.
+// The 6-month rule also leaves out reminder edits on policies about to expire.
+// Checked against production (Oct/Nov/Dec 2026): staff-added policies plus
+// imported records renewed by editing, each renewal counted once.
+// Expiring: vehicles whose latest policy ends in the period (so not renewed
+// yet). Sold: vehicles with a sale date in the period. DND vehicles are
+// left out, as everywhere else in Vehicles & Insurance. Lists are capped.
+const REPORT_LIST_CAP = 5000;
+
+export async function getCarsReportSummary(req: OrgRequest, res: Response): Promise<void> {
+  try {
+    if (!(await assertCarsAdminTools(req, res))) return;
+    if (!(await assertCarsSection(req, res, "VEHICLES_INSURANCE"))) return;
+    const orgId = req.organizationId!;
+    const range = createdAtRange(req.query.from, req.query.to);
+    if (range === null) { badRequest(res, "Invalid date range"); return; }
+    const from = range?.gte ?? new Date("1970-01-01T00:00:00Z");
+    const to = range?.lt ?? new Date("9999-12-31T00:00:00Z");
+
+    const renewalsCte = Prisma.sql`
+      WITH bursts AS (
+        SELECT date_trunc('minute', "createdAt") AS minute FROM "VehicleInsurance"
+        WHERE "organizationId" = ${orgId} GROUP BY 1 HAVING COUNT(*) >= 20
+      ), q AS (
+        SELECT i.id, i.provider, i."policyNumber", i.type::text AS type, i."startDate", i."endDate", i.premium, i."createdAt", i."updatedAt",
+          v.make, v.model, v."registrationNo", v."ownerName", v."ownerPhone",
+          (i."updatedAt" > i."createdAt" + interval '1 minute') AS edited,
+          ((i."createdAt" - v."createdAt" < interval '5 minutes') OR date_trunc('minute', i."createdAt") IN (SELECT minute FROM bursts)) AS import_born,
+          (i."startDate" = i."endDate" - interval '1 year') AS import_dates
+        FROM "VehicleInsurance" i JOIN "Vehicle" v ON v.id = i."vehicleId"
+        WHERE i."organizationId" = ${orgId} AND v."isDoNotCall" = false
+      ), p AS (
+        SELECT *, CASE WHEN import_born THEN "updatedAt" ELSE "createdAt" END AS saved_at FROM q
+      )`;
+    const renewalWhere = Prisma.sql`
+      provider <> '' AND saved_at >= ${from} AND saved_at < ${to}
+      AND "endDate" >= saved_at + interval '6 months'
+      AND (NOT import_born OR (edited AND NOT (import_dates AND "startDate" < "updatedAt" - interval '45 days')))`;
+
+    const expiringCte = Prisma.sql`
+      WITH latest AS (
+        SELECT DISTINCT ON ("vehicleId") "vehicleId", id, provider, type::text AS type, "startDate", "endDate", premium
+        FROM "VehicleInsurance" WHERE "organizationId" = ${orgId}
+        ORDER BY "vehicleId", "endDate" DESC
+      )`;
+
+    const [renewTotals, renewRows, expiringTotals, expiringRows, soldTotals] = await Promise.all([
+      prisma.$queryRaw<{ count: bigint; premium: number | null }[]>`
+        ${renewalsCte} SELECT COUNT(*) AS count, SUM(premium) AS premium FROM p WHERE ${renewalWhere}`,
+      prisma.$queryRaw<any[]>`
+        ${renewalsCte} SELECT id, provider, "policyNumber", type, "startDate", "endDate", premium, make, model, "registrationNo", "ownerName", "ownerPhone", saved_at AS "savedAt"
+        FROM p WHERE ${renewalWhere} ORDER BY saved_at DESC LIMIT ${REPORT_LIST_CAP}`,
+      prisma.$queryRaw<{ count: bigint }[]>`
+        ${expiringCte} SELECT COUNT(*) AS count FROM latest l JOIN "Vehicle" v ON v.id = l."vehicleId" AND v."isDoNotCall" = false
+        WHERE l."endDate" >= ${from} AND l."endDate" < ${to}`,
+      prisma.$queryRaw<any[]>`
+        ${expiringCte} SELECT l.id, l.provider, l.type, l."startDate", l."endDate", l.premium, v.make, v.model, v."registrationNo", v."ownerName", v."ownerPhone"
+        FROM latest l JOIN "Vehicle" v ON v.id = l."vehicleId" AND v."isDoNotCall" = false
+        WHERE l."endDate" >= ${from} AND l."endDate" < ${to} ORDER BY l."endDate" ASC LIMIT ${REPORT_LIST_CAP}`,
+      prisma.$queryRaw<{ count: bigint; revenue: number | null }[]>`
+        SELECT COUNT(*) AS count, SUM("salePrice") AS revenue FROM "Vehicle"
+        WHERE "organizationId" = ${orgId} AND "isDoNotCall" = false AND "soldAt" >= ${from} AND "soldAt" < ${to}`,
+    ]);
+
+    const renewedCount = Number(renewTotals[0]?.count ?? 0);
+    const expiringCount = Number(expiringTotals[0]?.count ?? 0);
+    ok(res, {
+      renewals: { count: renewedCount, premium: Number(renewTotals[0]?.premium ?? 0), rows: renewRows, truncated: renewedCount > renewRows.length },
+      expiring: { count: expiringCount, rows: expiringRows, truncated: expiringCount > expiringRows.length },
+      sold: { count: Number(soldTotals[0]?.count ?? 0), revenue: Number(soldTotals[0]?.revenue ?? 0) },
+    });
   } catch (e) { serverError(res, e); }
 }
 
@@ -2279,6 +2420,7 @@ const SOURCE_KEYS = ["INSTAGRAM", "RS", "DS", "CTE", "META_ADS", "SEO", "REFERRA
 
 export async function listHistoricalStats(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const rows = await db().carHistoricalStat.findMany({ where: { organizationId: req.organizationId! }, orderBy: { month: "asc" } });
     ok(res, rows);
   } catch (e) { serverError(res, e); }
@@ -2286,6 +2428,7 @@ export async function listHistoricalStats(req: OrgRequest, res: Response): Promi
 
 export async function bulkImportHistoricalStats(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const { rows } = req.body as { rows: any[] };
     if (!Array.isArray(rows) || rows.length === 0) { badRequest(res, "rows array is required"); return; }
     const orgId = req.organizationId!;
@@ -2331,6 +2474,7 @@ export async function bulkImportHistoricalStats(req: OrgRequest, res: Response):
 
 export async function deleteHistoricalStat(req: OrgRequest, res: Response): Promise<void> {
   try {
+    if (!(await assertCarsAdminTools(req, res))) return;
     const existing = await db().carHistoricalStat.findFirst({ where: { id: req.params.id, organizationId: req.organizationId! } });
     if (!existing) { notFound(res, "Historical stat not found"); return; }
     await db().carHistoricalStat.delete({ where: { id: existing.id } });

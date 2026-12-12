@@ -1566,7 +1566,9 @@ function WhatsAppModal({ lead, onClose, onLogged }: { lead: CarLead; onClose: ()
   const vars: WhatsAppVars = {
     name: tidyCase(lead.name.trim().split(/\s+/)[0] ?? "", false),
     car: tidyCase([lead.interestedMake, lead.interestedModel].filter(Boolean).join(" ")),
-    sender: tidyCase((user?.name ?? "").trim().split(/\s+/)[0] ?? "", false),
+    // A generic login name such as "Sales 1" isn't a person's name: greet as
+    // the business ("this is Shreya Cars") instead of "this is Sales".
+    sender: /^sales\s*\d*$/i.test((user?.name ?? "").trim()) ? "" : tidyCase((user?.name ?? "").trim().split(/\s+/)[0] ?? "", false),
     org: activeOrg?.name ?? "our showroom",
   };
   const options = WHATSAPP_MESSAGES[lead.leadType === "SELLER" ? "SELLER" : "BUYER"];
@@ -2914,8 +2916,27 @@ function leadFilterParams(f: {
   return params;
 }
 
+// GET /cars/leads/monthly-report — one row per month.
+interface MonthlyReportRow {
+  month: string; totalEnquiries: number; bySource: Record<string, number>; byStatus: Record<string, number>;
+  testDrivesDone: number; converted: number; conversionRate: number; salesBySource?: Record<string, number>; isHistorical?: boolean;
+}
+// GET /cars/stats — the lead-tile part the Reports tab reads.
+interface LeadStatsSide { total: number; byStatus: { status: string; _count: number }[] }
+
+// GET /cars/reports/summary — Reports tab insurance and sales for a period.
+interface ReportPolicy {
+  id: string; provider: string; policyNumber?: string | null; type: string; startDate: string; endDate: string; premium?: number | null;
+  make?: string; model?: string; registrationNo?: string | null; ownerName?: string | null; ownerPhone?: string | null; savedAt?: string;
+}
+interface ReportSummary {
+  renewals: { count: number; premium: number; rows: ReportPolicy[]; truncated: boolean };
+  expiring: { count: number; rows: ReportPolicy[]; truncated: boolean };
+  sold: { count: number; revenue: number };
+}
+
 // ── Download Leads (Excel) ───────────────────────────────────────────────
-type ExportLead = CarLead & { assignedToName?: string | null; customValues?: Record<string, string>; [key: string]: unknown };
+type ExportLead =CarLead & { assignedToName?: string | null; customValues?: Record<string, string>; [key: string]: unknown };
 
 // DD/MM/YYYY in the viewer's local time — the same day the app shows.
 function fmtDay(v?: string | null): string {
@@ -3071,16 +3092,21 @@ export default function CarsPage() {
   const canSeeSeller = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.SELLER");
   const canSeeInsurance = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.VEHICLES_INSURANCE");
   const canSeePreOrder = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.PRE_ORDER");
+  // Shreya Cars keeps import / export / Download Leads and the Reports tab
+  // to its admin login (Owner/Admin); the server refuses them for everyone
+  // else too (assertCarsAdminTools). Other orgs are unchanged.
+  const canUseAdminTools = !isShreyaCarsOrg(activeOrg) || isOrgAdmin;
   const VISIBLE_TABS: CarsTab[] = [
     ...(canSeeBuyer ? (["leads"] as const) : []),
     ...(canSeeSeller ? (["sellerleads"] as const) : []),
     ...(canSeePreOrder ? (["preorder"] as const) : []),
     ...(canSeeInsurance ? (["vehicles", "warranty"] as const) : []),
-    // Follow-ups and Monthly Report are cross-section views — the backend
-    // already scopes what each shows down to the sections this user has
+    // Follow-ups and Reports are cross-section views — the backend already
+    // scopes what each shows down to the sections this user has
     // (listCarLeads/listInsuranceFollowUps), so both stay visible to anyone
     // with at least one Cars section rather than being tied to just one.
-    ...((canSeeBuyer || canSeeSeller || canSeeInsurance) ? (["followups", "reports"] as const) : []),
+    ...((canSeeBuyer || canSeeSeller || canSeeInsurance) ? (["followups"] as const) : []),
+    ...((canSeeBuyer || canSeeSeller || canSeeInsurance) && canUseAdminTools ? (["reports"] as const) : []),
     ...((canSeeBuyer || canSeeSeller || canSeeInsurance) ? (["dnd"] as const) : []),
   ];
 
@@ -3091,7 +3117,7 @@ export default function CarsPage() {
   useEffect(() => {
     if (!VISIBLE_TABS.includes(tab) && VISIBLE_TABS.length > 0) setTabRaw(VISIBLE_TABS[0]);
   }, [canSeeBuyer, canSeeSeller, canSeeInsurance]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [monthlyReport, setMonthlyReport] = useState<any[]>([]);
+  const [monthlyReport, setMonthlyReport] = useState<MonthlyReportRow[]>([]);
   const [leads, setLeads] = useState<CarLead[]>([]);
   const [dndBuyerLeads, setDndBuyerLeads] = useState<CarLead[]>([]);
   const [dndSellerLeads, setDndSellerLeads] = useState<CarLead[]>([]);
@@ -3228,58 +3254,129 @@ export default function CarsPage() {
   // can use it; the server applies the same access rules as the list, so a
   // salesperson only ever gets their own leads.
   const [downloadingLeads, setDownloadingLeads] = useState(false);
+  // Builds and saves the leads Excel for any set of filters — used by the
+  // Buyer/Seller tabs' "Download Leads" (current tab filters) and by the
+  // Reports tab (its own period / section / salesperson / status).
+  async function runLeadsDownload(o: {
+    leadType: "BUYER" | "SELLER"; search: string; assignedTo: string; contacted: boolean; notContacted: boolean;
+    notContactedSince: string; status: string; stage: string; dates: ReturnType<typeof leadDateRange>;
+  }): Promise<void> {
+    setActionError("");
+    const dateParams = new URLSearchParams();
+    if (o.dates?.from) dateParams.set("createdFrom", o.dates.from.toISOString());
+    if (o.dates?.to) dateParams.set("createdTo", o.dates.to.toISOString());
+    const params = leadFilterParams({
+      tab: o.leadType === "SELLER" ? "sellerleads" : "leads", search: o.search, assignedTo: o.assignedTo, contacted: o.contacted,
+      notContacted: o.notContacted, notContactedSince: o.notContactedSince, status: o.status, stage: o.stage, dateParams,
+    });
+    const r = await api.get(`/cars/leads/export?${params}`, { timeout: 120000 });
+    const { leads: rows, customFields, truncated, maxRows } = r.data.data as { leads: ExportLead[]; customFields: { id: string; label: string }[]; truncated: boolean; maxRows: number };
+    if (!rows.length) { setActionError("No leads match the current filters, so there is nothing to download."); return; }
+
+    const salesperson = o.assignedTo ? employeeName(o.assignedTo) ?? "Selected salesperson" : "";
+    const statusText = o.contacted ? "Contacted (Lead Status set)" : o.notContacted ? "Not Contacted" : o.status ? LEAD_STATUS[o.status]?.label ?? o.status : "";
+    const filters = [
+      statusText || "All statuses",
+      o.stage ? LEAD_STAGE[o.stage]?.label ?? o.stage : "All stages",
+      salesperson || "All salespeople",
+      o.dates ? `Enquired ${o.dates.label}` : "All dates",
+      ...(o.search ? [`Search "${o.search}"`] : []),
+    ].join(" · ");
+    const now = new Date();
+    const XLSX = await import("xlsx");
+    const wb = buildLeadsWorkbook(XLSX, {
+      leads: rows, customFields, leadType: o.leadType,
+      title: `${activeOrg?.name ?? "Car Resale"} — ${o.leadType === "SELLER" ? "Seller" : "Buyer"} leads`,
+      filters,
+      downloadedBy: `${fmtDay(now.toISOString())} ${now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}${user?.name ? ` by ${user.name}` : ""}`,
+    });
+    const fileName = [
+      slugify(activeOrg?.slug || activeOrg?.name || "car-resale"),
+      o.leadType === "SELLER" ? "seller-leads" : "buyer-leads",
+      statusText && slugify(statusText),
+      o.stage && slugify(LEAD_STAGE[o.stage]?.label ?? o.stage),
+      salesperson && slugify(salesperson),
+      o.dates && slugify(o.dates.label.replace(/^in /, "")),
+      localYmd(now),
+    ].filter(Boolean).join("-") + ".xlsx";
+    XLSX.writeFile(wb, fileName);
+    if (truncated) setActionError(`Only the first ${maxRows.toLocaleString("en-IN")} leads were downloaded. Narrow the filters (e.g. by month) to get the rest.`);
+  }
   async function downloadLeads() {
     if (tab !== "leads" && tab !== "sellerleads") return;
-    setActionError("");
     setDownloadingLeads(true);
     try {
-      const dates = leadDateRange(leadDateMode, leadDateMonth, leadDateFrom, leadDateTo);
-      const dateParams = new URLSearchParams();
-      if (dates?.from) dateParams.set("createdFrom", dates.from.toISOString());
-      if (dates?.to) dateParams.set("createdTo", dates.to.toISOString());
-      const params = leadFilterParams({
-        tab, search, assignedTo: assignedToFilter, contacted: contactedFilter, notContacted: notContactedFilter,
-        notContactedSince, status: statusFilter, stage: leadStageFilter, dateParams,
+      await runLeadsDownload({
+        leadType: tab === "sellerleads" ? "SELLER" : "BUYER", search, assignedTo: assignedToFilter,
+        contacted: contactedFilter, notContacted: notContactedFilter, notContactedSince, status: statusFilter,
+        stage: leadStageFilter, dates: leadDateRange(leadDateMode, leadDateMonth, leadDateFrom, leadDateTo),
       });
-      const r = await api.get(`/cars/leads/export?${params}`, { timeout: 120000 });
-      const { leads: rows, customFields, truncated, maxRows } = r.data.data as { leads: ExportLead[]; customFields: { id: string; label: string }[]; truncated: boolean; maxRows: number };
-      if (!rows.length) { setActionError("No leads match the current filters, so there is nothing to download."); return; }
-
-      const leadType = tab === "sellerleads" ? "SELLER" : "BUYER";
-      const salesperson = assignedToFilter ? employeeName(assignedToFilter) ?? "Selected salesperson" : "";
-      const statusText = contactedFilter ? "Contacted (Lead Status set)" : notContactedFilter ? "Not Contacted" : statusFilter ? LEAD_STATUS[statusFilter]?.label ?? statusFilter : "";
-      const filters = [
-        statusText || "All statuses",
-        leadStageFilter ? LEAD_STAGE[leadStageFilter]?.label ?? leadStageFilter : "All stages",
-        salesperson || "All salespeople",
-        dates ? `Enquired ${dates.label}` : "All dates",
-        ...(search ? [`Search "${search}"`] : []),
-      ].join(" · ");
-      const now = new Date();
-      const XLSX = await import("xlsx");
-      const wb = buildLeadsWorkbook(XLSX, {
-        leads: rows, customFields, leadType,
-        title: `${activeOrg?.name ?? "Car Resale"} — ${leadType === "SELLER" ? "Seller" : "Buyer"} leads`,
-        filters,
-        downloadedBy: `${fmtDay(now.toISOString())} ${now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}${user?.name ? ` by ${user.name}` : ""}`,
-      });
-      const fileName = [
-        slugify(activeOrg?.slug || activeOrg?.name || "car-resale"),
-        leadType === "SELLER" ? "seller-leads" : "buyer-leads",
-        statusText && slugify(statusText),
-        leadStageFilter && slugify(LEAD_STAGE[leadStageFilter]?.label ?? leadStageFilter),
-        salesperson && slugify(salesperson),
-        dates && slugify(dates.label.replace(/^in /, "")),
-        localYmd(now),
-      ].filter(Boolean).join("-") + ".xlsx";
-      XLSX.writeFile(wb, fileName);
-      if (truncated) setActionError(`Only the first ${maxRows.toLocaleString("en-IN")} leads were downloaded. Narrow the filters (e.g. by month) to get the rest.`);
     } catch (e) {
       setActionError(getApiError(e));
     } finally {
       setDownloadingLeads(false);
     }
   }
+
+  // ── Reports tab (admin-only at Shreya Cars) ──────────────────────────────
+  // Its own filters, independent of the Buyer/Seller tabs': a period (same
+  // choices as the enquiry-date filter, defaulting to this month), Buyer or
+  // Seller, a salesperson, and a status used by "Download leads".
+  const [reportDateMode, setReportDateMode] = useState<LeadDateMode>("this_month");
+  const [reportMonth, setReportMonth] = useState("");
+  const [reportFrom, setReportFrom] = useState("");
+  const [reportTo, setReportTo] = useState("");
+  const [reportSection, setReportSection] = useState<"BUYER" | "SELLER">(canSeeBuyer || !canSeeSeller ? "BUYER" : "SELLER");
+  const [reportSalesperson, setReportSalesperson] = useState("");
+  const [reportStatus, setReportStatus] = useState("");
+  const [reportStats, setReportStats] = useState<{ buyer?: LeadStatsSide; seller?: LeadStatsSide } | null>(null);
+  const [reportSummary, setReportSummary] = useState<ReportSummary | null>(null);
+  const [reportDownloading, setReportDownloading] = useState("");
+  const reportDates = leadDateRange(reportDateMode, reportMonth, reportFrom, reportTo);
+  const reportPeriodLabel = reportDates ? reportDates.label : "all time";
+
+  async function reportDownload(kind: string, run: () => Promise<void>) {
+    setReportDownloading(kind);
+    try { await run(); } catch (e) { setActionError(getApiError(e)); } finally { setReportDownloading(""); }
+  }
+  const reportFileName = (what: string) =>
+    [slugify(activeOrg?.slug || activeOrg?.name || "car-resale"), what, slugify(reportPeriodLabel.replace(/^in /, "")), localYmd(new Date())].filter(Boolean).join("-") + ".xlsx";
+  async function saveSheet(fileName: string, sheetName: string, rows: (string | number)[][]) {
+    const XLSX = await import("xlsx");
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws["!cols"] = (rows[0] ?? []).map((_, c) => ({ wch: Math.min(40, Math.max(10, ...rows.slice(0, 300).map(r => String(r[c] ?? "").length + 2))) }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    XLSX.writeFile(wb, fileName);
+  }
+  const downloadReportLeads = () => reportDownload("leads", () => runLeadsDownload({
+    leadType: reportSection, search: "", assignedTo: reportSalesperson, contacted: false, notContacted: false,
+    notContactedSince: "", status: reportStatus, stage: "", dates: reportDates,
+  }));
+  const policyVehicle = (p: ReportPolicy) => [p.make, p.model].filter(Boolean).join(" ");
+  const downloadRenewals = () => reportDownload("renewals", async () => {
+    const rows = reportSummary?.renewals.rows ?? [];
+    if (!rows.length) { setActionError("No renewals in this period, so there is nothing to download."); return; }
+    await saveSheet(reportFileName("insurance-renewals"), "Renewals", [
+      ["Renewed On", "Vehicle", "Reg No", "Owner", "Phone", "Insurer", "Type", "Policy No", "Start", "Expiry", "Premium (₹)"],
+      ...rows.map(p => [fmtDay(p.savedAt), policyVehicle(p), p.registrationNo ?? "", p.ownerName ?? "", String(p.ownerPhone ?? ""), p.provider, SELLER_INSURANCE_TYPES[p.type] ?? p.type, p.policyNumber ?? "", fmtDay(p.startDate), fmtDay(p.endDate), p.premium ?? ""]),
+    ]);
+  });
+  const downloadExpiring = () => reportDownload("expiring", async () => {
+    const rows = reportSummary?.expiring.rows ?? [];
+    if (!rows.length) { setActionError("No policies expire in this period, so there is nothing to download."); return; }
+    await saveSheet(reportFileName("insurance-expiring"), "Expiring", [
+      ["Expiry", "Vehicle", "Reg No", "Owner", "Phone", "Insurer", "Type", "Premium (₹)"],
+      ...rows.map(p => [fmtDay(p.endDate), policyVehicle(p), p.registrationNo ?? "", p.ownerName ?? "", String(p.ownerPhone ?? ""), p.provider || "—", SELLER_INSURANCE_TYPES[p.type] ?? p.type, p.premium ?? ""]),
+    ]);
+  });
+  const downloadMonthly = () => reportDownload("monthly", async () => {
+    if (!monthlyReport.length) return;
+    await saveSheet(reportFileName(`${reportSection === "SELLER" ? "seller" : "buyer"}-monthly-report`), "Monthly", [
+      ["Month", "Total Enquiries", ...LEAD_STATUSES.map(s => LEAD_STATUS[s].label), "TD Done", "Conv %"],
+      ...monthlyReport.map((m) => [m.month, m.totalEnquiries, ...LEAD_STATUSES.map(s => m.byStatus?.[s] ?? 0), m.testDrivesDone, `${m.conversionRate}%`]),
+    ]);
+  });
 
   async function setLeadDnd(lead: CarLead, isDoNotCall: boolean) {
     setActionError("");
@@ -3476,12 +3573,29 @@ export default function CarsPage() {
         setWarrantyVehicles(r.data.data.vehicles ?? []);
         setWarrantyTotals({ total: r.data.data.total ?? 0, truncated: r.data.data.truncated ?? false });
       } else {
-        const r = await api.get("/cars/leads/monthly-report?months=12");
-        setMonthlyReport(r.data.data.months ?? []);
+        // Reports: everything follows the tab's own filters. Months are
+        // bucketed in the viewer's time zone so they match the lead tabs.
+        const dates = leadDateRange(reportDateMode, reportMonth, reportFrom, reportTo);
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
+        const monthly = new URLSearchParams({ leadType: reportSection, tz });
+        const leadStats = new URLSearchParams();
+        const summary = new URLSearchParams();
+        if (dates?.from) { monthly.set("createdFrom", dates.from.toISOString()); leadStats.set("createdFrom", dates.from.toISOString()); summary.set("from", dates.from.toISOString()); }
+        if (dates?.to) { monthly.set("createdTo", dates.to.toISOString()); leadStats.set("createdTo", dates.to.toISOString()); summary.set("to", dates.to.toISOString()); }
+        if (!dates) monthly.set("months", "12");
+        if (reportSalesperson) { monthly.set("assignedToId", reportSalesperson); leadStats.set("assignedToId", reportSalesperson); }
+        const [mr, st, su] = await Promise.all([
+          api.get(`/cars/leads/monthly-report?${monthly}`),
+          api.get(`/cars/stats?${leadStats}`),
+          canSeeInsurance ? api.get(`/cars/reports/summary?${summary}`) : Promise.resolve(null),
+        ]);
+        setMonthlyReport(mr.data.data.months ?? []);
+        setReportStats(st.data.data);
+        setReportSummary(su?.data.data ?? null);
       }
     } catch { /* ignore */ }
     setLoading(false);
-  }, [tab, search, statusFilter, leadOriginFilter, leadStageFilter, assignedToFilter, notContactedFilter, contactedFilter, notContactedSince, leadDateMode, leadDateMonth, leadDateFrom, leadDateTo, leadsPage, preOrdersPage, salesPeriod, insuranceFrom, insuranceTo, dndPage, canSeeBuyer, canSeeSeller, canSeeInsurance]);
+  }, [tab, search, statusFilter, leadOriginFilter, leadStageFilter, assignedToFilter, notContactedFilter, contactedFilter, notContactedSince, leadDateMode, leadDateMonth, leadDateFrom, leadDateTo, leadsPage, preOrdersPage, salesPeriod, insuranceFrom, insuranceTo, dndPage, canSeeBuyer, canSeeSeller, canSeeInsurance, reportDateMode, reportMonth, reportFrom, reportTo, reportSection, reportSalesperson]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -3520,27 +3634,35 @@ export default function CarsPage() {
         <div className="flex items-center gap-2">
           {tab === "leads" || tab === "sellerleads" ? (
             <>
-              <button onClick={() => downloadCsvTemplate(`${tab === "sellerleads" ? "seller" : "buyer"}-leads-template.csv`, tab === "sellerleads" ? SELLER_LEAD_CSV_TEMPLATE : BUYER_LEAD_CSV_TEMPLATE)} style={S.ghost} title="Download the exact CSV format Import expects">
-                <Download style={{ width: 13, height: 13 }} /> Export Format
-              </button>
-              <button onClick={() => setShowImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
-              <button onClick={downloadLeads} disabled={downloadingLeads} style={{ ...S.ghost, opacity: downloadingLeads ? 0.6 : 1, cursor: downloadingLeads ? "wait" : "pointer" }}
-                title="Download every lead matching the current filters as an Excel file">
-                <FileSpreadsheet style={{ width: 13, height: 13 }} /> {downloadingLeads ? "Preparing…" : "Download Leads"}
-              </button>
+              {canUseAdminTools && (
+                <>
+                  <button onClick={() => downloadCsvTemplate(`${tab === "sellerleads" ? "seller" : "buyer"}-leads-template.csv`, tab === "sellerleads" ? SELLER_LEAD_CSV_TEMPLATE : BUYER_LEAD_CSV_TEMPLATE)} style={S.ghost} title="Download the exact CSV format Import expects">
+                    <Download style={{ width: 13, height: 13 }} /> Export Format
+                  </button>
+                  <button onClick={() => setShowImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
+                  <button onClick={downloadLeads} disabled={downloadingLeads} style={{ ...S.ghost, opacity: downloadingLeads ? 0.6 : 1, cursor: downloadingLeads ? "wait" : "pointer" }}
+                    title="Download every lead matching the current filters as an Excel file">
+                    <FileSpreadsheet style={{ width: 13, height: 13 }} /> {downloadingLeads ? "Preparing…" : "Download Leads"}
+                  </button>
+                </>
+              )}
               <button onClick={() => { setEditLead(null); setShowLeadModal(true); }} style={S.btn}><Plus style={{ width: 13, height: 13 }} /> Add {tab === "sellerleads" ? "Seller " : ""}Lead</button>
             </>
           ) : tab === "preorder" ? (
             <button onClick={() => { setEditPreOrder(null); setShowPreOrderModal(true); }} style={S.btn}><Plus style={{ width: 13, height: 13 }} /> Add Pre-order</button>
           ) : tab === "vehicles" ? (
             <>
-              <button onClick={() => downloadCsvTemplate("vehicles-insurance-template.csv", VEHICLE_CSV_TEMPLATE)} style={S.ghost} title="Download the exact CSV format Import expects">
-                <Download style={{ width: 13, height: 13 }} /> Export Format
-              </button>
-              <button onClick={() => setShowVehicleImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
+              {canUseAdminTools && (
+                <>
+                  <button onClick={() => downloadCsvTemplate("vehicles-insurance-template.csv", VEHICLE_CSV_TEMPLATE)} style={S.ghost} title="Download the exact CSV format Import expects">
+                    <Download style={{ width: 13, height: 13 }} /> Export Format
+                  </button>
+                  <button onClick={() => setShowVehicleImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
+                </>
+              )}
               <button onClick={() => setShowAddVehicle(true)} style={S.btn}><Plus style={{ width: 13, height: 13 }} /> Add Vehicle</button>
             </>
-          ) : tab === "reports" ? (
+          ) : tab === "reports" && canUseAdminTools ? (
             <button onClick={() => setShowHistoricalImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import Historical Data</button>
           ) : null}
         </div>
@@ -3605,7 +3727,7 @@ export default function CarsPage() {
           <button key={tKey} onClick={() => { setTab(tKey); setStatusFilter(""); setNotContactedFilter(false); setContactedFilter(false); setSearch(""); if (tKey === "dnd") setDndPage(1); }}
             style={{ padding: "8px 16px", background: "none", border: "none", borderBottom: tab === tKey ? "2px solid #38bdf8" : "2px solid transparent", color: tab === tKey ? "#38bdf8" : "var(--text-ghost)", fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
             {tKey === "leads" ? "Buyer Leads" : tKey === "sellerleads" ? "Seller Leads" : tKey === "preorder" ? "Pre-order" : tKey === "vehicles" ? "Vehicles & Insurance"
-              : tKey === "warranty" ? "Warranty" : tKey === "followups" ? "Follow-ups" : tKey === "dnd" ? "DND" : "Monthly Report"}
+              : tKey === "warranty" ? "Warranty" : tKey === "followups" ? "Follow-ups" : tKey === "dnd" ? "DND" : "Reports"}
           </button>
         ))}
       </div>
@@ -4292,69 +4414,191 @@ export default function CarsPage() {
           )}
         </>
       ) : (
-        <div className="table-wrap">
-          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-            <thead>
-              <tr>
-                {["Month", "Total Enq.", "Hot", "Warm", "Cold", "Not Int.", "Lost", "TD Done", "Converted", "Conv %"].map(h => (
-                  <th key={h} style={{ textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {monthlyReport.map((m: any) => (
-                <tr key={m.month}>
-                  <td style={{ padding: "10px 12px", fontSize: 13, color: "var(--text-primary)", fontWeight: 600, borderBottom: "1px solid var(--bg-hover)", whiteSpace: "nowrap" }}>
-                    {new Date(`${m.month}-01`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" })}
-                    {m.isHistorical && <span style={{ marginLeft: 6, fontSize: 9, padding: "1px 6px", borderRadius: 4, background: "var(--bg-hover)", color: "var(--text-ghost)", fontWeight: 700 }}>IMPORTED</span>}
-                  </td>
-                  <td style={{ padding: "10px 12px", fontSize: 13, color: "var(--text-primary)", fontWeight: 700, borderBottom: "1px solid var(--bg-hover)" }}>{m.totalEnquiries}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "#f87171", borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus.HOT ?? 0}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "#fbbf24", borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus.WARM ?? 0}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "#60a5fa", borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus.COLD ?? 0}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "var(--text-ghost)", borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus.NOT_INTERESTED ?? 0}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "var(--text-ghost)", borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus.LOST ?? 0}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "#4ade80", borderBottom: "1px solid var(--bg-hover)" }}>{m.testDrivesDone}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: "#4ade80", fontWeight: 700, borderBottom: "1px solid var(--bg-hover)" }}>{m.converted}</td>
-                  <td style={{ padding: "10px 12px", fontSize: 12, color: m.conversionRate > 20 ? "#4ade80" : "var(--text-ghost)", fontWeight: 700, borderBottom: "1px solid var(--bg-hover)" }}>{m.conversionRate}%</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {monthlyReport.length > 0 && (
-            <div style={{ padding: "16px 12px 0" }}>
-              <p style={{ fontSize: 11, color: "var(--text-ghost)", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 700 }}>By Source (all months shown)</p>
-              <div className="flex flex-wrap gap-2">
-                {Object.entries(
-                  monthlyReport.reduce((acc: Record<string, number>, m: any) => {
-                    for (const [k, v] of Object.entries(m.bySource as Record<string, number>)) acc[k] = (acc[k] ?? 0) + v;
-                    return acc;
-                  }, {})
-                ).map(([src, count]) => (
-                  <span key={src} style={{ fontSize: 11, padding: "4px 10px", borderRadius: 6, background: "var(--bg-hover)", color: "var(--text-secondary)" }}>
-                    {SOURCES[src] || src}: <strong style={{ color: "var(--text-primary)" }}>{count as number}</strong>
-                  </span>
-                ))}
+        <div>
+          {/* Reports filters — the tab's own, independent of the lead tabs */}
+          <div style={{ ...S.card, marginBottom: 16 }}>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span style={{ fontSize: 11, color: "var(--text-ghost)", fontWeight: 700 }}>Period</span>
+              <select style={S.inp} value={reportDateMode}
+                onChange={e => {
+                  const mode = e.target.value as LeadDateMode;
+                  const today = new Date();
+                  if (mode === "month" && !reportMonth) setReportMonth(localYmd(today).slice(0, 7));
+                  if (mode === "custom" && !reportFrom && !reportTo) {
+                    setReportFrom(localYmd(new Date(today.getFullYear(), today.getMonth(), 1)));
+                    setReportTo(localYmd(today));
+                  }
+                  setReportDateMode(mode);
+                }}>
+                <option value="">All time</option>
+                <option value="today">Today</option>
+                <option value="last7">Last 7 days</option>
+                <option value="this_month">This month</option>
+                <option value="last_month">Last month</option>
+                <option value="this_year">This year</option>
+                <option value="month">Choose month…</option>
+                <option value="custom">Custom range…</option>
+              </select>
+              {reportDateMode === "month" && <input type="month" style={S.inp} value={reportMonth} onChange={e => setReportMonth(e.target.value)} />}
+              {reportDateMode === "custom" && (
+                <>
+                  <input type="date" style={S.inp} value={reportFrom} max={reportTo || undefined} onChange={e => setReportFrom(e.target.value)} aria-label="From date" />
+                  <span style={{ fontSize: 11, color: "var(--text-ghost)" }}>to</span>
+                  <input type="date" style={S.inp} value={reportTo} min={reportFrom || undefined} onChange={e => setReportTo(e.target.value)} aria-label="To date" />
+                </>
+              )}
+              {canSeeBuyer && canSeeSeller && (
+                <select style={S.inp} value={reportSection} onChange={e => { setReportSection(e.target.value as "BUYER" | "SELLER"); setReportStatus(""); }}>
+                  <option value="BUYER">Buyer leads</option>
+                  <option value="SELLER">Seller leads</option>
+                </select>
+              )}
+              <select style={S.inp} value={reportSalesperson} onChange={e => setReportSalesperson(e.target.value)}>
+                <option value="">All salespeople</option>
+                {employees.map(emp => <option key={emp.id} value={emp.id}>{emp.name}</option>)}
+              </select>
+            </div>
+            <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 8 }}>
+              Showing {reportSection === "SELLER" ? "seller" : "buyer"} leads enquired {reportPeriodLabel}
+              {reportSalesperson ? ` · ${employeeName(reportSalesperson) ?? "selected salesperson"}` : " · all salespeople"}
+            </p>
+          </div>
+
+          {/* Leads in the period — click a card to choose what "Download leads" downloads */}
+          {(() => {
+            const cat = reportSection === "SELLER" ? reportStats?.seller : reportStats?.buyer;
+            const cards = [
+              { key: "", label: `All ${reportSection === "SELLER" ? "seller" : "buyer"} leads`, value: cat?.total ?? 0, color: "#818cf8" },
+              ...LEAD_STATUSES.map(s => ({ key: s, label: LEAD_STATUS[s].label, value: cat?.byStatus?.find(row => row.status === s)?._count ?? 0, color: LEAD_STATUS[s].color })),
+            ];
+            return (
+              <div style={{ ...S.card, marginBottom: 16 }}>
+                <div className="flex items-center justify-between gap-2 flex-wrap mb-3">
+                  <div style={{ fontWeight: 700, fontSize: 13, color: "var(--text-primary)" }}>Leads</div>
+                  <button onClick={downloadReportLeads} disabled={!!reportDownloading} style={{ ...S.ghost, opacity: reportDownloading ? 0.6 : 1 }}>
+                    <FileSpreadsheet style={{ width: 13, height: 13 }} />
+                    {reportDownloading === "leads" ? "Preparing…" : `Download ${reportStatus ? LEAD_STATUS[reportStatus].label.toLowerCase() : "all"} leads`}
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2">
+                  {cards.map(c => (
+                    <button key={c.key || "all"} onClick={() => setReportStatus(c.key)}
+                      style={{ ...S.card, padding: "10px 12px", textAlign: "left", cursor: "pointer", border: `1px solid ${reportStatus === c.key ? c.color : "var(--border)"}` }}>
+                      <div className="text-lg font-bold" style={{ color: c.color }}>{c.value}</div>
+                      <div className="text-[11px] leading-tight" style={{ color: "var(--text-ghost)" }}>{c.label}</div>
+                    </button>
+                  ))}
+                </div>
+                <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 8 }}>Click a card to choose which leads to download. Do-not-call leads are left out, as on the lead tabs.</p>
               </div>
+            );
+          })()}
+
+          {/* Insurance and sales in the period */}
+          {canSeeInsurance && reportSummary && (
+            <div style={{ ...S.card, marginBottom: 16 }}>
+              <div style={{ fontWeight: 700, fontSize: 13, color: "var(--text-primary)", marginBottom: 12 }}>Insurance & sales</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div style={{ ...S.card, padding: "12px 14px" }}>
+                  <div className="text-xl font-bold" style={{ color: "#4ade80" }}>{reportSummary.renewals.count.toLocaleString("en-IN")}</div>
+                  <div className="text-[11px]" style={{ color: "var(--text-ghost)" }}>Insurance renewed{reportSummary.renewals.premium > 0 ? ` · ₹${reportSummary.renewals.premium.toLocaleString("en-IN")} premium` : ""}</div>
+                  <button onClick={downloadRenewals} disabled={!!reportDownloading} style={{ ...S.ghost, marginTop: 8, fontSize: 11, opacity: reportDownloading ? 0.6 : 1 }}>
+                    <FileSpreadsheet style={{ width: 12, height: 12 }} /> {reportDownloading === "renewals" ? "Preparing…" : "Download list"}
+                  </button>
+                </div>
+                <div style={{ ...S.card, padding: "12px 14px" }}>
+                  <div className="text-xl font-bold" style={{ color: "#f87171" }}>{reportSummary.expiring.count.toLocaleString("en-IN")}</div>
+                  <div className="text-[11px]" style={{ color: "var(--text-ghost)" }}>Expiring in this period, not renewed yet</div>
+                  <button onClick={downloadExpiring} disabled={!!reportDownloading} style={{ ...S.ghost, marginTop: 8, fontSize: 11, opacity: reportDownloading ? 0.6 : 1 }}>
+                    <FileSpreadsheet style={{ width: 12, height: 12 }} /> {reportDownloading === "expiring" ? "Preparing…" : "Download list"}
+                  </button>
+                </div>
+                <div style={{ ...S.card, padding: "12px 14px" }}>
+                  <div className="text-xl font-bold" style={{ color: "#38bdf8" }}>{reportSummary.sold.count.toLocaleString("en-IN")}</div>
+                  <div className="text-[11px]" style={{ color: "var(--text-ghost)" }}>Vehicles sold{reportSummary.sold.revenue > 0 ? ` · ₹${reportSummary.sold.revenue.toLocaleString("en-IN")}` : ""}</div>
+                </div>
+              </div>
+              <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 8 }}>
+                Renewed = a policy staff added in this period, or an imported record staff updated to a new insurer and expiry in this period, running at least 6 months past that date. Each renewal counts once; edits that only add a reminder don't count.
+                Insurance figures cover all salespeople.
+                {(reportSummary.renewals.truncated || reportSummary.expiring.truncated) && " Lists are capped at 5,000 rows — narrow the period to download the rest."}
+              </p>
             </div>
           )}
-          {monthlyReport.some((m: any) => m.salesBySource) && (
-            <div style={{ padding: "12px 12px 16px" }}>
-              <p style={{ fontSize: 11, color: "var(--text-ghost)", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 700 }}>Sales by Source (imported months)</p>
-              <div className="flex flex-wrap gap-2">
-                {Object.entries(
-                  monthlyReport.reduce((acc: Record<string, number>, m: any) => {
-                    for (const [k, v] of Object.entries((m.salesBySource ?? {}) as Record<string, number>)) acc[k] = (acc[k] ?? 0) + v;
-                    return acc;
-                  }, {})
-                ).filter(([, count]) => (count as number) > 0).map(([src, count]) => (
-                  <span key={src} style={{ fontSize: 11, padding: "4px 10px", borderRadius: 6, background: "var(--bg-hover)", color: "var(--text-secondary)" }}>
-                    {SOURCES[src] || src}: <strong style={{ color: "#4ade80" }}>{count as number}</strong>
-                  </span>
-                ))}
-              </div>
+
+          {/* Month by month */}
+          <div style={S.card}>
+            <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+              <div style={{ fontWeight: 700, fontSize: 13, color: "var(--text-primary)" }}>Month by month — {reportSection === "SELLER" ? "seller" : "buyer"} leads</div>
+              <button onClick={downloadMonthly} disabled={!!reportDownloading || !monthlyReport.length} style={{ ...S.ghost, opacity: reportDownloading || !monthlyReport.length ? 0.6 : 1 }}>
+                <FileSpreadsheet style={{ width: 13, height: 13 }} /> {reportDownloading === "monthly" ? "Preparing…" : "Download table"}
+              </button>
             </div>
-          )}
+            <div className="table-wrap">
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead>
+                  <tr>
+                    {["Month", "Total Enq.", ...LEAD_STATUSES.map(s => LEAD_STATUS[s].label), "TD Done", "Conv %"].map(h => (
+                      <th key={h} style={{ textAlign: "left", padding: "10px 12px", fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthlyReport.map((m) => (
+                    <tr key={m.month}>
+                      <td style={{ padding: "10px 12px", fontSize: 13, color: "var(--text-primary)", fontWeight: 600, borderBottom: "1px solid var(--bg-hover)", whiteSpace: "nowrap" }}>
+                        {new Date(Number(m.month.slice(0, 4)), Number(m.month.slice(5, 7)) - 1, 1).toLocaleDateString("en-IN", { month: "short", year: "2-digit" })}
+                        {m.isHistorical && <span style={{ marginLeft: 6, fontSize: 9, padding: "1px 6px", borderRadius: 4, background: "var(--bg-hover)", color: "var(--text-ghost)", fontWeight: 700 }}>IMPORTED</span>}
+                      </td>
+                      <td style={{ padding: "10px 12px", fontSize: 13, color: "var(--text-primary)", fontWeight: 700, borderBottom: "1px solid var(--bg-hover)" }}>{m.totalEnquiries}</td>
+                      {LEAD_STATUSES.map(s => (
+                        <td key={s} style={{ padding: "10px 12px", fontSize: 12, color: LEAD_STATUS[s].color, borderBottom: "1px solid var(--bg-hover)" }}>{m.byStatus?.[s] ?? 0}</td>
+                      ))}
+                      <td style={{ padding: "10px 12px", fontSize: 12, color: "#4ade80", borderBottom: "1px solid var(--bg-hover)" }}>{m.testDrivesDone}</td>
+                      <td style={{ padding: "10px 12px", fontSize: 12, color: m.conversionRate > 20 ? "#4ade80" : "var(--text-ghost)", fontWeight: 700, borderBottom: "1px solid var(--bg-hover)" }}>{m.conversionRate}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 8 }}>
+              Each row adds up: Total = the status columns. TD Done counts the "Test Drive Done" tick-box or the "TD Done" stage. Months follow your local time.
+            </p>
+            {monthlyReport.length > 0 && (
+              <div style={{ paddingTop: 12 }}>
+                <p style={{ fontSize: 11, color: "var(--text-ghost)", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 700 }}>By Source (all months shown)</p>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(
+                    monthlyReport.reduce((acc: Record<string, number>, m) => {
+                      for (const [k, v] of Object.entries(m.bySource as Record<string, number>)) acc[k] = (acc[k] ?? 0) + v;
+                      return acc;
+                    }, {})
+                  ).map(([src, count]) => (
+                    <span key={src} style={{ fontSize: 11, padding: "4px 10px", borderRadius: 6, background: "var(--bg-hover)", color: "var(--text-secondary)" }}>
+                      {SOURCES[src] || src}: <strong style={{ color: "var(--text-primary)" }}>{count as number}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {monthlyReport.some((m) => m.salesBySource) && (
+              <div style={{ paddingTop: 12 }}>
+                <p style={{ fontSize: 11, color: "var(--text-ghost)", marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 700 }}>Sales by Source (imported months)</p>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(
+                    monthlyReport.reduce((acc: Record<string, number>, m) => {
+                      for (const [k, v] of Object.entries((m.salesBySource ?? {}) as Record<string, number>)) acc[k] = (acc[k] ?? 0) + v;
+                      return acc;
+                    }, {})
+                  ).filter(([, count]) => (count as number) > 0).map(([src, count]) => (
+                    <span key={src} style={{ fontSize: 11, padding: "4px 10px", borderRadius: 6, background: "var(--bg-hover)", color: "var(--text-secondary)" }}>
+                      {SOURCES[src] || src}: <strong style={{ color: "#4ade80" }}>{count as number}</strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

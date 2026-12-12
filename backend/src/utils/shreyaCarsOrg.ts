@@ -23,3 +23,14 @@ export async function isShreyaCarsOrgId(organizationId: string): Promise<boolean
   });
   return isShreyaCarsOrg(org);
 }
+
+/**
+ * Shreya Cars treats OWNER and ADMIN as its "admin login": only they get the
+ * admin-only Cars features (import / export / Download Leads / Reports) and
+ * see every salesperson's quotations. Everyone else is a salesperson or
+ * section login. Other orgs are unaffected: this returns false for them.
+ */
+export async function isShreyaCarsNonAdmin(organizationId: string, role: string | null | undefined): Promise<boolean> {
+  if (role === "OWNER" || role === "ADMIN") return false;
+  return isShreyaCarsOrgId(organizationId);
+}
