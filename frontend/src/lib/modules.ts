@@ -335,6 +335,22 @@ export const ALL_MODULES: ModuleDefinition[] = [
     defaultFor: [], // not auto-selected for any business type — enabled explicitly per org
     restricted: true, // only the super admin can grant this, at org-creation time or via module-request approval
   },
+  {
+    // The /quotations page as a module of its own, for orgs that don't use
+    // the CRM/Sales group it otherwise lives in (e.g. Car Resale dealers).
+    // Orgs with CRM/Dispatch/Marketing already reach it from that group.
+    key: "QUOTATIONS",
+    label: "Quotations",
+    description: "Create quotations for customers, print or save them as PDF, and send them on WhatsApp.",
+    href: "/quotations",
+    category: "operations",
+    iconName: "FileText",
+    accentColor: "#818CF8",
+    accentBg: "rgba(129,140,248,0.1)",
+    accentBorder: "rgba(129,140,248,0.2)",
+    defaultFor: [], // not auto-selected for any business type — enabled explicitly per org
+    restricted: true, // only the super admin can grant this, at org-creation time or via module-request approval
+  },
 ];
 
 export const MODULE_CATEGORIES = [

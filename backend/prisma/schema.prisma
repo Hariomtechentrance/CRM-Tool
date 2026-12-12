@@ -1906,6 +1906,14 @@ model Quotation {
   total           Float           @default(0)
   notes           String?
   terms           String?
+  // Car repair / service quotation (Car Resale orgs) — all optional, unused by
+  // the generic quotation format.
+  vehicleName     String?
+  registrationNo  String?
+  kms             Int?
+  quotationDate   DateTime?
+  approvalDate    DateTime?
+  advance         Float           @default(0)
   createdById     String?
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
@@ -1931,6 +1939,10 @@ model QuotationItem {
   discount    Float   @default(0)
   total       Float
   productId   String?
+  // Car service quotation sections: PARTS (spares), LABOUR, OUTSIDE (outside
+  // work). Null for the generic format.
+  category    String?
+  remarks     String?
 
   quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
   product   Product?  @relation(fields: [productId], references: [id])
