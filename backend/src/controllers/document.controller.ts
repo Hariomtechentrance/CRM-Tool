@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from "uuid";
 import { prisma } from "../lib/prisma";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, badRequest, serverError } from "../utils/response";
+import { R2_PATH_PREFIX, isObjectStorageConfigured, putObject, getObjectStream, deleteObject } from "../lib/objectStorage";
 
 // ── Allowed MIME types ──────────────────────────────────────
 const ALLOWED_TYPES: Record<string, string> = {
@@ -67,6 +68,14 @@ if (useCloudinary) {
     api_key:    process.env.CLOUDINARY_API_KEY,
     api_secret: process.env.CLOUDINARY_API_SECRET,
   });
+}
+
+// Where uploads are kept, in order: Cloudflare R2 (durable, private — see
+// lib/objectStorage), then Cloudinary, then the server disk. The disk is
+// wiped on every Render deploy/restart, so in production it loses files.
+const useObjectStorage = isObjectStorageConfigured();
+if (!useObjectStorage && !useCloudinary && process.env.NODE_ENV === "production") {
+  console.warn("[documents] No R2/Cloudinary storage configured: uploaded documents go to the server disk and are lost on every deploy. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET.");
 }
 
 // Always use memory storage — we decide where to persist in the controller
@@ -136,7 +145,20 @@ export async function uploadDocuments(req: OrgRequest, res: Response): Promise<v
       let filePath: string;
       let fileName: string;
 
-      if (useCloudinary) {
+      if (useObjectStorage) {
+        // Durable storage. No fallback to disk on failure: a file "saved"
+        // there would vanish at the next deploy, which is worse than a
+        // clear "try again".
+        fileName = `${uuidv4()}${path.extname(file.originalname).toLowerCase()}`;
+        const key = `documents/${orgId}/${String(entityType).toLowerCase().replace(/[^a-z0-9_-]/g, "")}/${fileName}`;
+        try {
+          await putObject(key, file.buffer, file.mimetype);
+        } catch (storeErr) {
+          console.error(`R2 upload failed for "${file.originalname}":`, storeErr);
+          throw Object.assign(new Error("Could not store the file right now. Please try again."), { status: 503 });
+        }
+        filePath = `${R2_PATH_PREFIX}${key}`;
+      } else if (useCloudinary) {
         try {
           const folder = `businessos/${orgId}/${entityType.toLowerCase()}`;
           const publicId = uuidv4();
@@ -179,6 +201,7 @@ export async function uploadDocuments(req: OrgRequest, res: Response): Promise<v
     // mismatch) behind what looked like a server crash.
     const status = (e as { status?: number })?.status;
     if (status === 400) { badRequest(res, (e as Error).message); return; }
+    if (status === 503) { res.status(503).json({ success: false, message: (e as Error).message }); return; }
     serverError(res, e);
   }
 }
@@ -227,6 +250,19 @@ export async function downloadDocument(req: OrgRequest, res: Response): Promise<
     const doc   = await prisma.document.findFirst({ where: { id, organizationId: orgId } });
     if (!doc) { res.status(404).json({ success: false, message: "File not found" }); return; }
 
+    // Durable storage (R2): stream it back through the API, so the same
+    // login + organization checks apply and the bucket stays private.
+    if (doc.filePath.startsWith(R2_PATH_PREFIX)) {
+      const body = await getObjectStream(doc.filePath.slice(R2_PATH_PREFIX.length));
+      if (!body) { res.status(404).json({ success: false, message: "File not found in storage" }); return; }
+      res.setHeader("Content-Type", doc.mimeType);
+      res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(doc.originalName)}"`);
+      res.setHeader("Content-Length", doc.fileSize);
+      body.on("error", (err) => { console.error("[documents] R2 stream failed:", err); res.destroy(err); });
+      body.pipe(res);
+      return;
+    }
+
     // Only redirect to trusted Cloudinary CDN — prevents open-redirect abuse
     if (
       doc.filePath.startsWith("https://res.cloudinary.com/") ||
@@ -267,7 +303,9 @@ export async function deleteDocument(req: OrgRequest, res: Response): Promise<vo
     const doc   = await prisma.document.findFirst({ where: { id, organizationId: orgId } });
     if (!doc) { res.status(404).json({ success: false, message: "Not found" }); return; }
 
-    if (useCloudinary && (doc.filePath.startsWith("http://") || doc.filePath.startsWith("https://"))) {
+    if (doc.filePath.startsWith(R2_PATH_PREFIX)) {
+      try { await deleteObject(doc.filePath.slice(R2_PATH_PREFIX.length)); } catch (err) { console.error("[documents] R2 delete failed:", err); }
+    } else if (useCloudinary && (doc.filePath.startsWith("http://") || doc.filePath.startsWith("https://"))) {
       // fileName stores the Cloudinary public_id
       try { await cloudinary.uploader.destroy(doc.fileName, { resource_type: "raw" }); } catch { /* best effort */ }
     } else {
