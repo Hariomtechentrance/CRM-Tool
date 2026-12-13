@@ -37,3 +37,12 @@ const WBA_ASSIGNMENT_MANAGER_EMAIL = "c.shubham@whitebandassociates.com";
 export function isWBAAssignmentManager(email: string | null | undefined): boolean {
   return (email ?? "").trim().toLowerCase() === WBA_ASSIGNMENT_MANAGER_EMAIL;
 }
+
+/**
+ * Who may (re)assign a WBA lead: Shubham, plus the org owner — the owner has
+ * full control everywhere else, and without this nobody could assign leads
+ * if Shubham's login were ever unavailable. Other managers still can't.
+ */
+export function canAssignWBALeads(email: string | null | undefined, memberRole: string | null | undefined): boolean {
+  return isWBAAssignmentManager(email) || memberRole === "OWNER";
+}

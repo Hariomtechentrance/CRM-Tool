@@ -3,7 +3,7 @@ import { authenticate } from "../middleware/auth";
 import { requireOrgContext } from "../middleware/orgContext";
 import {
   listLeads, getLead, createLead, updateLead, deleteLead, addLeadActivity,
-  listCampaigns, createCampaign, getLeadStats, getLeadFilterOptions,
+  listCampaigns, createCampaign, getLeadStats, exportLeads, getTeamPerformance, getActivityFeed, getLeadFilterOptions,
   bulkImportLeads, convertLeadToDeal,
 } from "../controllers/leads.controller";
 
@@ -11,6 +11,9 @@ const router = Router();
 router.use(authenticate, requireOrgContext);
 
 router.get("/stats",           getLeadStats);
+router.get("/export",          exportLeads);
+router.get("/team",            getTeamPerformance);
+router.get("/activity-feed",   getActivityFeed);
 router.get("/filter-options",  getLeadFilterOptions);
 router.get("/campaigns",       listCampaigns);
 router.post("/campaigns",      createCampaign);

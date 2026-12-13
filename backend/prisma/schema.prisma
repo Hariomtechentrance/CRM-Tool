@@ -1556,6 +1556,9 @@ model Lead {
   tags             String[]   @default([])
   score            Int        @default(0)
   leadGrade        String?
+  // HOT | WARM | NORMAL | COLD — how keen the lead is, separate from the
+  // pipeline stage (status) and the A–D grade.
+  rating           String?
   isDoNotCall      Boolean    @default(false)
   nextFollowUpDate DateTime?
   noFollowUp       Boolean    @default(false)
@@ -1563,6 +1566,8 @@ model Lead {
   convertedAt      DateTime?
   partyId          String?
   isActive         Boolean    @default(true)
+  // User.id of whoever added the lead (manual add or import).
+  createdById      String?
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
 
@@ -1596,6 +1601,7 @@ model LeadActivity {
 
   @@index([leadId])
   @@index([followUpDate])
+  @@index([createdById, createdAt])
 }
 
 model Appointment {

@@ -80,10 +80,14 @@ export default function TodaysFollowUps() {
   useEffect(() => {
     if (!canSeeMarketing && !canSeeCars) { setLoading(false); return; }
     const assignedParam = !isOrgAdmin && user?.id ? `&assignedToId=${user.id}` : "";
+    // Lead assignments store the assignee's Employee id, not their login's
+    // User id — "me" makes the server resolve it (passing user.id matched
+    // nothing, so non-admins always saw an empty list here).
+    const leadsAssignedParam = !isOrgAdmin ? "&assignedToId=me" : "";
     const calls: Promise<FollowUpItem[]>[] = [];
     if (canSeeMarketing) {
       calls.push(
-        api.get(`/leads?followUp=due&limit=8${assignedParam}`)
+        api.get(`/leads?followUp=due&limit=8${leadsAssignedParam}`)
           .then(r => (r.data.data.leads ?? []).map((l: any) => ({ id: l.id, name: l.name, company: l.company, status: l.status, nextFollowUpDate: l.nextFollowUpDate, assignedTo: l.assignedTo, section: "CRM" as const })))
           .catch(() => [])
       );

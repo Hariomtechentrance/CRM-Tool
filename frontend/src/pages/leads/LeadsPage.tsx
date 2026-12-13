@@ -5,15 +5,18 @@ import CustomFieldRenderer from "@/components/CustomFieldRenderer";
 import { useTranslation } from 'react-i18next';
 import { kPhone, kAlpha } from "@/lib/fieldRules";
 import { useAuthStore } from "@/stores/authStore";
-import { isWBAOrg, isWBAAssignmentManager, isDeployraOrg } from "@/lib/org";
+import { isWBAOrg, canAssignWBALeads, isDeployraOrg } from "@/lib/org";
 import { WBA_CATEGORIES } from "@/pages/wba/WBAPage";
+import { STATUS_CONFIG, RATING_CONFIG, RATINGS, istToday, downloadLeadsExcel, type ExportedLead } from "./leadsShared";
+import LeadHistoryModal from "./LeadHistoryModal";
+import TeamReport from "./TeamReport";
 
 const LEAD_FIELD_FILTER: Record<string, React.KeyboardEventHandler<HTMLInputElement>> = { phone: kPhone, phone2: kPhone, city: kAlpha };
 const LEAD_FIELD_MAXLEN: Record<string, number> = { phone: 15, phone2: 15, city: 100 };
 import {
   Phone, Mail, Plus, Search, X, Upload,
   User, Clock, CheckCircle, PhoneCall,
-  MessageSquare, Calendar, RefreshCw, ArrowRight, Trash2,
+  MessageSquare, Calendar, RefreshCw, ArrowRight, Trash2, Download, History,
 } from "lucide-react";
 import ConfirmDialog from "@/components/ConfirmDialog";
 
@@ -24,16 +27,6 @@ const S = {
   card: { background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 12, padding: 16 } as React.CSSProperties,
 };
 
-const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
-  NEW:         { label: "New",         color: "#818cf8", bg: "#1e1b4b" },
-  CONTACTED:   { label: "Contacted",   color: "#fbbf24", bg: "#451a03" },
-  QUALIFIED:   { label: "Qualified",   color: "#34d399", bg: "#064e3b" },
-  PROPOSAL:    { label: "Proposal",    color: "#60a5fa", bg: "#1e3a5f" },
-  NEGOTIATION: { label: "Negotiation", color: "#f97316", bg: "#431407" },
-  WON:         { label: "Won",         color: "#4ade80", bg: "#14532d" },
-  LOST:        { label: "Lost",        color: "#f87171", bg: "#450a0a" },
-};
-
 const SOURCES = ["WEBSITE","REFERRAL","SOCIAL_MEDIA","EMAIL","PHONE","EXHIBITION","JUSTDIAL","INDIAMART","FACEBOOK","INSTAGRAM","WHATSAPP","OTHER"];
 const CALL_OUTCOMES = ["ANSWERED","NO_ANSWER","BUSY","CALLBACK_REQUESTED","WRONG_NUMBER","VOICEMAIL"];
 const GRADES = ["A","B","C","D"];
@@ -42,7 +35,7 @@ const GRADE_COLOR: Record<string,string> = { A:"#4ade80", B:"#60a5fa", C:"#fbbf2
 interface Lead {
   id: string; name: string; company?: string; email?: string; website?: string; phone?: string; phone2?: string;
   city?: string; industry?: string; source: string; status: string; value?: number;
-  score: number; leadGrade?: string; isDoNotCall: boolean; tags: string[]; notes?: string;
+  score: number; leadGrade?: string; rating?: string | null; isDoNotCall: boolean; tags: string[]; notes?: string;
   nextFollowUpDate?: string; noFollowUp?: boolean; lastContactedAt?: string; assignedToId?: string;
   assignedTo?: { name: string } | null;
   createdAt: string; campaign?: { name: string } | null;
@@ -221,19 +214,20 @@ function BookAppointmentModal({ lead, onClose, onSaved }: { lead: Lead; onClose:
 // ── Lead Form Modal ───────────────────────────────────────────
 export function LeadFormModal({ lead, employees, campaigns, onClose, onSaved }: { lead?: Lead | null; employees: Employee[]; campaigns?: any[]; onClose: () => void; onSaved: () => void }) {
   const { activeOrg, user } = useAuthStore();
-  // WBA: everyone can add/edit a lead, but only Shubham may assign it to an
-  // employee — enforced server-side too, this just keeps the control from
-  // inviting a rejected request from anyone else.
+  // WBA: everyone can add/edit a lead, but only Shubham (or the owner) may
+  // assign it to an employee — enforced server-side too, this just keeps the
+  // control from inviting a rejected request from anyone else.
   const wbaOrg = isWBAOrg(activeOrg);
   const deployraOrg = isDeployraOrg(activeOrg);
-  const canAssign = !wbaOrg || isWBAAssignmentManager(user?.email);
+  const canAssign = !wbaOrg || canAssignWBALeads(user?.email, activeOrg?.role);
+  const [showHistory, setShowHistory] = useState(false);
   const [form, setForm] = useState({
     name: lead?.name ?? "", company: lead?.company ?? "", email: lead?.email ?? "",
     website: lead?.website ?? "",
     phone: lead?.phone ?? "", phone2: lead?.phone2 ?? "", city: lead?.city ?? "",
     industry: lead?.industry ?? "", source: lead?.source ?? "OTHER", status: lead?.status ?? "NEW",
     value: lead?.value?.toString() ?? "", assignedToId: lead?.assignedToId ?? "",
-    notes: lead?.notes ?? "", leadGrade: lead?.leadGrade ?? "", isDoNotCall: lead?.isDoNotCall ?? false,
+    notes: lead?.notes ?? "", leadGrade: lead?.leadGrade ?? "", rating: lead?.rating ?? "", isDoNotCall: lead?.isDoNotCall ?? false,
     nextFollowUpDate: lead?.nextFollowUpDate ? lead.nextFollowUpDate.substring(0, 16) : "",
     tags: lead?.tags?.join(", ") ?? "",
   });
@@ -247,15 +241,22 @@ export function LeadFormModal({ lead, employees, campaigns, onClose, onSaved }: 
     if (!form.name.trim()) return;
     setSaving(true);
     try {
+      // On edit, a blank field is sent as null so clearing it actually
+      // clears it (before, a blanked company/phone/follow-up silently kept
+      // its old value). On add, blanks are simply left out.
+      const blank = lead ? null : undefined;
+      const txt = (v: string) => (v.trim() ? v.trim() : blank);
       const payload = {
-        name: form.name, company: form.company || undefined, email: form.email || undefined,
-        website: form.website || undefined,
-        phone: form.phone || undefined, phone2: form.phone2 || undefined, city: form.city || undefined,
-        industry: form.industry || undefined, source: form.source, status: form.status,
-        value: form.value ? parseFloat(form.value) : undefined,
-        assignedToId: form.assignedToId || undefined, notes: form.notes || undefined,
-        leadGrade: form.leadGrade || undefined, isDoNotCall: form.isDoNotCall,
-        nextFollowUpDate: form.nextFollowUpDate || undefined,
+        name: form.name.trim(), company: txt(form.company), email: txt(form.email),
+        website: txt(form.website),
+        phone: txt(form.phone), phone2: txt(form.phone2), city: txt(form.city),
+        industry: txt(form.industry), source: form.source, status: form.status,
+        value: form.value ? parseFloat(form.value) : blank,
+        // Only someone allowed to assign sends a change; everyone else leaves it as it was.
+        ...(canAssign && { assignedToId: form.assignedToId || blank }),
+        notes: txt(form.notes),
+        leadGrade: form.leadGrade || blank, rating: form.rating || blank, isDoNotCall: form.isDoNotCall,
+        nextFollowUpDate: form.nextFollowUpDate || blank,
         tags: form.tags ? form.tags.split(",").map((t: string) => t.trim()).filter(Boolean) : [],
       };
       if (lead) await api.patch(`/leads/${lead.id}`, payload);
@@ -309,6 +310,13 @@ export function LeadFormModal({ lead, employees, campaigns, onClose, onSaved }: 
               </select>
             </div>
             <div>
+              <label className="block text-[11px] font-semibold mb-1" style={{ color: "var(--text-ghost)" }}>Rating</label>
+              <select style={{ ...S.inp, width: "100%" }} value={form.rating} onChange={e => f("rating")(e.target.value)}>
+                <option value="">Not rated</option>
+                {RATINGS.map(r => <option key={r} value={r}>{RATING_CONFIG[r].icon} {RATING_CONFIG[r].label}</option>)}
+              </select>
+            </div>
+            <div>
               <label className="block text-[11px] font-semibold mb-1" style={{ color: "var(--text-ghost)" }}>Grade</label>
               <select style={{ ...S.inp, width: "100%" }} value={form.leadGrade} onChange={e => f("leadGrade")(e.target.value)}>
                 <option value="">Not rated</option>
@@ -321,7 +329,7 @@ export function LeadFormModal({ lead, employees, campaigns, onClose, onSaved }: 
             </div>
             <div>
               <label className="block text-[11px] font-semibold mb-1" style={{ color: "var(--text-ghost)" }}>
-                Assign To {!canAssign && <span style={{ fontWeight: 400, textTransform: "none" }}>(Shubham only)</span>}
+                Assign To {!canAssign && <span style={{ fontWeight: 400, textTransform: "none" }}>(Shubham or owner only)</span>}
               </label>
               <select style={{ ...S.inp, width: "100%", opacity: canAssign ? 1 : 0.6, cursor: canAssign ? "auto" : "not-allowed" }}
                 value={form.assignedToId} onChange={e => f("assignedToId")(e.target.value)} disabled={!canAssign}>
@@ -354,15 +362,17 @@ export function LeadFormModal({ lead, employees, campaigns, onClose, onSaved }: 
         </div>
         {lead?.id && <CustomFieldRenderer entity="LEAD" entityId={lead.id} />}
         <div className="flex justify-between items-center gap-3 mt-4">
-          {canDelete
-            ? <button onClick={() => setConfirmDelete(true)} style={{ ...S.ghost, color: "#f87171", display: "flex", alignItems: "center", gap: 5 }}><Trash2 style={{ width: 13, height: 13 }} /> Delete</button>
-            : <span />}
+          <div className="flex gap-2">
+            {canDelete && <button onClick={() => setConfirmDelete(true)} style={{ ...S.ghost, color: "#f87171", display: "flex", alignItems: "center", gap: 5 }}><Trash2 style={{ width: 13, height: 13 }} /> Delete</button>}
+            {lead && <button onClick={() => setShowHistory(true)} style={S.ghost}><History style={{ width: 13, height: 13 }} /> History</button>}
+          </div>
           <div className="flex gap-3">
             <button onClick={onClose} style={S.ghost}>Cancel</button>
             <button onClick={save} disabled={saving || !form.name.trim()} style={S.btn}>{saving ? "Saving…" : lead ? "Update" : "Add Lead"}</button>
           </div>
         </div>
       </div>
+      {showHistory && lead && <LeadHistoryModal leadId={lead.id} onClose={() => setShowHistory(false)} />}
       {confirmDelete && (
         <ConfirmDialog
           title="Delete Lead"
@@ -413,9 +423,11 @@ function parseLeadCsvText(csvText: string): Record<string, string>[] {
   });
 }
 
-function ImportModal({ campaigns, onClose, onImported }: { campaigns: any[]; onClose: () => void; onImported: () => void }) {
-  const { activeOrg } = useAuthStore();
+function ImportModal({ campaigns, employees, onClose, onImported }: { campaigns: any[]; employees: Employee[]; onClose: () => void; onImported: () => void }) {
+  const { activeOrg, user } = useAuthStore();
   const deployraOrg = isDeployraOrg(activeOrg);
+  const canAssign = !isWBAOrg(activeOrg) || canAssignWBALeads(user?.email, activeOrg?.role);
+  const [assignedToId, setAssignedToId] = useState("");
   const [csvText, setCsvText] = useState("");
   const [fileName, setFileName] = useState("");
   const [fileRows, setFileRows] = useState<Record<string, any>[] | null>(null);
@@ -453,7 +465,7 @@ function ImportModal({ campaigns, onClose, onImported }: { campaigns: any[]; onC
     if (!rows || rows.length === 0) return;
     setImporting(true);
     try {
-      const r = await api.post("/leads/bulk-import", { leads: rows, source, campaignId: campaignId || undefined });
+      const r = await api.post("/leads/bulk-import", { leads: rows, source, campaignId: campaignId || undefined, assignedToId: assignedToId || undefined });
       setResult(r.data.data);
       if (r.data.data.created > 0) onImported();
     } catch (e: any) {
@@ -522,6 +534,15 @@ function ImportModal({ campaigns, onClose, onImported }: { campaigns: any[]; onC
                   {campaigns.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
               </div>
+              {canAssign && (
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold mb-1" style={{ color: "var(--text-ghost)" }}>Assign all imported leads to</label>
+                  <select style={{ ...S.inp, width: "100%" }} value={assignedToId} onChange={e => setAssignedToId(e.target.value)}>
+                    <option value="">Leave unassigned</option>
+                    {employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+                  </select>
+                </div>
+              )}
             </div>
             <div className="flex items-center gap-3">
               <div style={{ flex: 1, height: 1, background: "var(--border)" }} />
@@ -596,8 +617,8 @@ function ConvertToProjectModal({ lead, onClose, onConverted }: { lead: Lead; onC
   );
 }
 
-function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onRefresh }: {
-  lead: Lead; employees: Employee[]; wbaOrg: boolean; onLog: () => void; onBook: () => void; onEdit: () => void; onRefresh: () => void;
+function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onHistory, onRefresh }: {
+  lead: Lead; employees: Employee[]; wbaOrg: boolean; onLog: () => void; onBook: () => void; onEdit: () => void; onHistory: () => void; onRefresh: () => void;
 }) {
   const now = new Date();
   const closed = lead.status === "WON" || lead.status === "LOST";
@@ -611,7 +632,10 @@ function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onRefresh }:
   const isImplied = !explicitFollowUp && !!implicitDue;
   const isOverdue = !!followUpDate && followUpDate < now && !closed;
   const isDueToday = !!followUpDate && !isOverdue && followUpDate.toDateString() === now.toDateString();
-  const assignee = employees.find(e => e.id === lead.assignedToId);
+  // The list carries the assignee's name — including someone who has since
+  // left, whom the (current staff only) directory no longer lists.
+  const assigneeName = lead.assignedTo?.name ?? employees.find(e => e.id === lead.assignedToId)?.name;
+  const rating = lead.rating ? RATING_CONFIG[lead.rating] : null;
   const [showConvert, setShowConvert] = useState(false);
 
   async function convertToDeal() {
@@ -631,6 +655,7 @@ function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onRefresh }:
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{lead.name}</span>
+            {rating && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 99, fontWeight: 700, background: rating.bg, color: rating.color }}>{rating.icon} {rating.label}</span>}
             {lead.leadGrade && <span style={{ fontSize: 10, padding: "1px 5px", borderRadius: 99, fontWeight: 700, background: "#0f172a", color: GRADE_COLOR[lead.leadGrade] }}>G{lead.leadGrade}</span>}
             {lead.isDoNotCall && <span style={{ fontSize: 10, padding: "1px 5px", borderRadius: 99, background: "#450a0a", color: "#f87171", fontWeight: 700 }}>DNC</span>}
           </div>
@@ -659,7 +684,7 @@ function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onRefresh }:
       <div className="flex items-center gap-1.5 mb-3 flex-wrap">
         <span style={{ fontSize: 10, padding: "1px 5px", borderRadius: 4, background: "var(--bg-hover)", color: "var(--text-ghost)" }}>{lead.source.replace(/_/g," ")}</span>
         {lead.tags.slice(0,2).map(t => <span key={t} style={{ fontSize: 10, padding: "1px 5px", borderRadius: 4, background: "#1e1b4b", color: "#a5b4fc" }}>{t}</span>)}
-        {assignee && <span className="ml-auto flex items-center gap-1 text-[10px]" style={{ color: "var(--text-ghost)" }}><User style={{ width: 9, height: 9 }} />{assignee.name}</span>}
+        {assigneeName && <span className="ml-auto flex items-center gap-1 text-[10px]" style={{ color: "var(--text-ghost)" }}><User style={{ width: 9, height: 9 }} />{assigneeName}</span>}
       </div>
 
       <div className="flex items-center gap-1.5 flex-wrap">
@@ -675,6 +700,9 @@ function LeadCard({ lead, employees, wbaOrg, onLog, onBook, onEdit, onRefresh }:
         <button onClick={onLog} style={{ ...S.ghost, padding: "5px 9px", fontSize: 11 }}><CheckCircle style={{ width: 10, height: 10 }} /> Log</button>
         <button onClick={onBook} style={{ ...S.ghost, padding: "5px 9px", fontSize: 11 }}><Calendar style={{ width: 10, height: 10 }} /> Book</button>
         <button onClick={onEdit} style={{ ...S.ghost, padding: "5px 9px", fontSize: 11 }}>Edit</button>
+        <button onClick={onHistory} title="Everything logged on this lead" style={{ ...S.ghost, padding: "5px 9px", fontSize: 11 }}>
+          <History style={{ width: 10, height: 10 }} /> History{lead._count?.activities ? ` (${lead._count.activities})` : ""}
+        </button>
         {(lead.status === "QUALIFIED" || lead.status === "PROPOSAL") && (
           <button onClick={wbaOrg ? () => setShowConvert(true) : convertToDeal} style={{ ...S.btn, padding: "5px 9px", fontSize: 11, marginLeft: "auto" }}>
             <ArrowRight style={{ width: 10, height: 10 }} /> {wbaOrg ? "Start Project" : "Deal"}
@@ -737,7 +765,7 @@ function DueLeadsModal({ employees, onClose, onChanged }: { employees: Employee[
                   <p style={{ fontSize: 11, fontWeight: 700, color, textTransform: "uppercase", letterSpacing: "0.05em", margin: "0 0 8px" }}>{label} ({group.length})</p>
                   <div className="space-y-2">
                     {group.map(({ lead, due }: { lead: Lead; due: Date }) => {
-                      const assignee = employees.find(e => e.id === lead.assignedToId);
+                      const assigneeName = lead.assignedTo?.name ?? employees.find(e => e.id === lead.assignedToId)?.name;
                       return (
                         <div key={lead.id} className="flex items-center justify-between gap-3 rounded-lg p-3" style={{ background: "var(--bg-hover)" }}>
                           <div className="min-w-0">
@@ -746,7 +774,7 @@ function DueLeadsModal({ employees, onClose, onChanged }: { employees: Employee[
                               <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 99, fontWeight: 700, background: STATUS_CONFIG[lead.status]?.bg, color: STATUS_CONFIG[lead.status]?.color }}>{STATUS_CONFIG[lead.status]?.label}</span>
                             </div>
                             <div className="text-xs" style={{ color: "var(--text-ghost)" }}>
-                              {lead.company || lead.phone || "—"}{assignee ? ` · ${assignee.name}` : ""} · {due.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
+                              {lead.company || lead.phone || "—"}{assigneeName ? ` · ${assigneeName}` : ""} · {due.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
                             </div>
                           </div>
                           <button onClick={() => setLogLead(lead)} style={{ ...S.ghost, flexShrink: 0 }}><CheckCircle style={{ width: 12, height: 12 }} /> Log</button>
@@ -766,16 +794,20 @@ function DueLeadsModal({ employees, onClose, onChanged }: { employees: Employee[
 }
 
 // ── Main Page ─────────────────────────────────────────────────
+type LeadsTab = "queue" | "all" | "kanban" | "team";
+
 export default function LeadsPage() {
   const { t } = useTranslation();
   const { activeOrg } = useAuthStore();
   const wbaOrg = isWBAOrg(activeOrg);
   const deployraOrg = isDeployraOrg(activeOrg);
+  // Owner / Admin / Manager: Excel download and the Team report.
+  const isManager = ["OWNER", "ADMIN", "MANAGER"].includes(activeOrg?.role ?? "");
   // Deployra: same "follow-ups clickable + a logged call must be paired with
   // an updated status" cold-calling discipline WBA already has — just without
   // WBA's Convert-to-Project / Shubham-only-assignment rules, which stay WBA-only.
   const coldCallWorkflow = wbaOrg || deployraOrg;
-  const [tab, setTab] = useState<"queue"|"all"|"kanban">("queue");
+  const [tab, setTab] = useState<LeadsTab>("queue");
   const [leads, setLeads] = useState<Lead[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [campaigns, setCampaigns] = useState<any[]>([]);
@@ -785,6 +817,10 @@ export default function LeadsPage() {
   const [filterStatus, setFilterStatus] = useState("");
   const [filterSource, setFilterSource] = useState("");
   const [filterGrade, setFilterGrade] = useState("");
+  const [filterRating, setFilterRating] = useState("");
+  const [filterAssignee, setFilterAssignee] = useState("");
+  const [createdFrom, setCreatedFrom] = useState("");
+  const [createdTo, setCreatedTo] = useState("");
   const [filterIndustry, setFilterIndustry] = useState("");
   const [filterCity, setFilterCity] = useState("");
   const [filterOptions, setFilterOptions] = useState<{ industries: string[]; cities: string[] }>({ industries: [], cities: [] });
@@ -793,31 +829,52 @@ export default function LeadsPage() {
   const [editLead, setEditLead] = useState<Lead | null>(null);
   const [logLead, setLogLead] = useState<Lead | null>(null);
   const [bookLead, setBookLead] = useState<Lead | null>(null);
+  const [historyLeadId, setHistoryLeadId] = useState<string | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [showDueModal, setShowDueModal] = useState(false);
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadMsg, setDownloadMsg] = useState("");
+
+  // The All Leads filters — shared by the list, the Pipeline board and the
+  // Excel download, so a download always matches what's on screen.
+  const filterParams = useCallback(() => {
+    const params = new URLSearchParams();
+    if (search) params.set("search", search);
+    if (filterStatus) params.set("status", filterStatus);
+    if (filterSource) params.set("source", filterSource);
+    if (filterGrade) params.set("grade", filterGrade);
+    if (filterRating) params.set("rating", filterRating);
+    if (filterAssignee) params.set("assignedToId", filterAssignee);
+    if (createdFrom) params.set("createdFrom", createdFrom);
+    if (createdTo) params.set("createdTo", createdTo);
+    if (filterIndustry) params.set("industry", filterIndustry);
+    if (filterCity) params.set("city", filterCity);
+    return params;
+  }, [search, filterStatus, filterSource, filterGrade, filterRating, filterAssignee, createdFrom, createdTo, filterIndustry, filterCity]);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ page: String(page), limit: "30" });
-      if (tab === "queue") params.set("myQueue", "true");
-      else {
-        if (search) params.set("search", search);
-        if (filterStatus) params.set("status", filterStatus);
-        if (filterSource) params.set("source", filterSource);
-        if (filterGrade) params.set("grade", filterGrade);
-        if (filterIndustry) params.set("industry", filterIndustry);
-        if (filterCity) params.set("city", filterCity);
+      const statsReq = api.get("/leads/stats");
+      if (tab === "team") {
+        setStats((await statsReq).data.data);
+      } else {
+        // The Pipeline board shows up to 500 at once (it used to show only
+        // the newest 30); the card views page through 30 at a time.
+        const params = tab === "queue" ? new URLSearchParams() : filterParams();
+        params.set("page", tab === "kanban" ? "1" : String(page));
+        params.set("limit", tab === "kanban" ? "500" : "30");
+        if (tab === "queue") params.set("myQueue", "true");
+        const [lr, sr] = await Promise.all([api.get(`/leads?${params}`), statsReq]);
+        setLeads(lr.data.data.leads ?? []);
+        setTotal(lr.data.data.total ?? 0);
+        setStats(sr.data.data);
       }
-      const [lr, sr] = await Promise.all([api.get(`/leads?${params}`), api.get("/leads/stats")]);
-      setLeads(lr.data.data.leads ?? []);
-      setTotal(lr.data.data.total ?? 0);
-      setStats(sr.data.data);
     } catch {}
     setLoading(false);
-  }, [tab, search, filterStatus, filterSource, filterGrade, filterIndustry, filterCity, page]);
+  }, [tab, filterParams, page]);
 
   useEffect(() => {
     load();
@@ -842,7 +899,31 @@ export default function LeadsPage() {
     setSearchParams(next, { replace: true });
   }, [searchParams]);
 
+  const clearFilters = () => {
+    setSearch(""); setFilterStatus(""); setFilterSource(""); setFilterGrade(""); setFilterRating("");
+    setFilterAssignee(""); setCreatedFrom(""); setCreatedTo(""); setFilterIndustry(""); setFilterCity(""); setPage(1);
+  };
+  const anyFilter = !!(search || filterStatus || filterSource || filterGrade || filterRating || filterAssignee || createdFrom || createdTo || filterIndustry || filterCity);
+  const showAll = (patch: () => void) => { clearFilters(); patch(); setTab("all"); };
+
+  async function downloadExcel() {
+    setDownloading(true); setDownloadMsg("");
+    try {
+      const r = await api.get(`/leads/export?${filterParams()}`);
+      const d = r.data.data as { leads: ExportedLead[]; total: number; truncated: boolean; maxRows: number };
+      if (!d.leads.length) { setDownloadMsg("No leads match these filters."); }
+      else {
+        await downloadLeadsExcel(d.leads, anyFilter ? `filtered-${istToday()}` : `all-${istToday()}`);
+        setDownloadMsg(d.truncated ? `Downloaded the newest ${d.maxRows.toLocaleString("en-IN")} — narrow the filters for the rest.` : `Downloaded ${d.total.toLocaleString("en-IN")} lead${d.total === 1 ? "" : "s"}.`);
+      }
+    } catch (e) {
+      setDownloadMsg((e as { response?: { data?: { message?: string } } }).response?.data?.message ?? "Download failed");
+    }
+    setDownloading(false);
+  }
+
   const kanbanCols = Object.entries(STATUS_CONFIG).map(([s, cfg]) => ({ status: s, ...cfg, leads: leads.filter(l => l.status === s) }));
+  const tabs: [LeadsTab, string][] = [["queue", "My Call Queue"], ["all", "All Leads"], ["kanban", "Pipeline"], ...(isManager ? [["team", "Team Report"] as [LeadsTab, string]] : [])];
 
   return (
     <div className="p-4">
@@ -851,22 +932,29 @@ export default function LeadsPage() {
           <h1 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>Lead Management</h1>
           <p className="text-xs" style={{ color: "var(--text-ghost)" }}>Cold calling · Follow-ups · Appointments · Automation</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {isManager && (
+            <button onClick={downloadExcel} disabled={downloading} style={S.ghost}
+              title={anyFilter ? "Download every lead matching the current filters" : "Download all leads (set filters on All Leads to narrow it)"}>
+              <Download style={{ width: 13, height: 13 }} /> {downloading ? "Preparing…" : anyFilter ? "Download Excel (filtered)" : "Download Excel"}
+            </button>
+          )}
           <button onClick={() => setShowImport(true)} style={S.ghost}><Upload style={{ width: 13, height: 13 }} /> Import CSV</button>
           <button onClick={() => setShowAdd(true)} style={S.btn}><Plus style={{ width: 13, height: 13 }} /> Add Lead</button>
         </div>
       </div>
+      {downloadMsg && <p className="text-xs mb-3" style={{ color: /fail|only/i.test(downloadMsg) ? "#f87171" : "#4ade80" }}>{downloadMsg}</p>}
 
       {/* Stats */}
       {stats && (
-        <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-4">
+        <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-3">
           {[
-            { label: "Total", value: stats.total, color: "#818cf8", onClick: () => { setTab("all"); setFilterStatus(""); setSearch(""); setPage(1); } },
+            { label: "Total", value: stats.total, color: "#818cf8", onClick: () => showAll(() => {}) },
             { label: "My Queue", value: stats.myQueue, color: "#60a5fa", onClick: () => setTab("queue") },
             { label: "Follow-ups Today", value: stats.todayFollowUps, color: "#fbbf24", onClick: () => setShowDueModal(true) },
             { label: "Overdue", value: stats.overdue, color: "#f87171", onClick: () => setShowDueModal(true) },
-            { label: "Won", value: stats.won, color: "#4ade80", onClick: () => { setTab("all"); setFilterStatus("WON"); setSearch(""); setPage(1); } },
-            { label: "Lost", value: stats.lost, color: "#94a3b8", onClick: () => { setTab("all"); setFilterStatus("LOST"); setSearch(""); setPage(1); } },
+            { label: "Won", value: stats.won, color: "#4ade80", onClick: () => showAll(() => setFilterStatus("WON")) },
+            { label: "Lost", value: stats.lost, color: "#94a3b8", onClick: () => showAll(() => setFilterStatus("LOST")) },
             { label: "Conv %", value: `${stats.convRate}%`, color: stats.convRate > 20 ? "#4ade80" : "#fbbf24", onClick: undefined },
           ].map(k => (
             <div key={k.label} onClick={coldCallWorkflow ? k.onClick : undefined}
@@ -879,57 +967,92 @@ export default function LeadsPage() {
           ))}
         </div>
       )}
+      {/* Hot / Warm / Normal / Cold — click to list them */}
+      {stats?.ratings && (
+        <div className="flex items-center gap-2 mb-4 flex-wrap">
+          {RATINGS.map(r => (
+            <button key={r} onClick={() => showAll(() => setFilterRating(r))}
+              style={{ ...S.ghost, background: RATING_CONFIG[r].bg, borderColor: filterRating === r && tab === "all" ? RATING_CONFIG[r].color : "transparent", color: RATING_CONFIG[r].color, fontWeight: 700 }}>
+              {RATING_CONFIG[r].icon} {RATING_CONFIG[r].label} <span style={{ fontSize: 14 }}>{stats.ratings[r] ?? 0}</span>
+            </button>
+          ))}
+          <button onClick={() => showAll(() => setFilterRating("NONE"))} style={{ ...S.ghost, fontWeight: 600 }}>
+            Not rated <span style={{ fontSize: 14 }}>{stats.ratings.NONE ?? 0}</span>
+          </button>
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex items-center gap-1 mb-4" style={{ borderBottom: "1px solid var(--border)" }}>
-        {(["queue","all","kanban"] as const).map(t => (
-          <button key={t} onClick={() => { setTab(t); setPage(1); }}
+        {tabs.map(([key, label]) => (
+          <button key={key} onClick={() => { setTab(key); setPage(1); }}
             className="px-4 py-2 text-xs font-semibold"
-            style={{ background: "none", border: "none", cursor: "pointer", color: tab === t ? "#6366f1" : "var(--text-ghost)", borderBottom: tab === t ? "2px solid #6366f1" : "2px solid transparent" }}>
-            {t === "queue" ? "My Call Queue" : t === "all" ? "All Leads" : "Pipeline"}
+            style={{ background: "none", border: "none", cursor: "pointer", color: tab === key ? "#6366f1" : "var(--text-ghost)", borderBottom: tab === key ? "2px solid #6366f1" : "2px solid transparent" }}>
+            {label}
           </button>
         ))}
       </div>
 
-      {/* Filters for All tab */}
-      {tab !== "kanban" && (
-        <div className="flex items-center gap-2 mb-4 flex-wrap">
+      {tab === "team" ? (
+        <TeamReport onOpenLeads={id => showAll(() => setFilterAssignee(id))} />
+      ) : <>
+      {/* Filters (All Leads and Pipeline) */}
+      <div className="flex items-center gap-2 mb-4 flex-wrap">
+        {tab !== "queue" && <>
+          <div className="relative">
+            <Search style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", width: 13, height: 13, color: "var(--text-ghost)" }} />
+            <input style={{ ...S.inp, paddingLeft: 30, width: 180 }} placeholder="Search…" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} />
+          </div>
           {tab === "all" && (
-            <div className="relative">
-              <Search style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", width: 13, height: 13, color: "var(--text-ghost)" }} />
-              <input style={{ ...S.inp, paddingLeft: 30, width: 180 }} placeholder="Search…" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} />
-            </div>
-          )}
-          {tab === "all" && <>
             <select style={S.inp} value={filterStatus} onChange={e => { setFilterStatus(e.target.value); setPage(1); }}>
               <option value="">All Status</option>
               {Object.entries(STATUS_CONFIG).map(([k,v]) => <option key={k} value={k}>{v.label}</option>)}
             </select>
-            <select style={S.inp} value={filterSource} onChange={e => { setFilterSource(e.target.value); setPage(1); }}>
-              <option value="">All Sources</option>
-              {SOURCES.map(s => <option key={s} value={s}>{s.replace(/_/g," ")}</option>)}
+          )}
+          <select style={S.inp} value={filterAssignee} onChange={e => { setFilterAssignee(e.target.value); setPage(1); }}>
+            <option value="">Everyone</option>
+            <option value="none">Unassigned</option>
+            {employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+            {filterAssignee && filterAssignee !== "none" && !employees.some(e => e.id === filterAssignee) && <option value={filterAssignee}>(former employee)</option>}
+          </select>
+          <select style={S.inp} value={filterRating} onChange={e => { setFilterRating(e.target.value); setPage(1); }}>
+            <option value="">All Ratings</option>
+            {RATINGS.map(r => <option key={r} value={r}>{RATING_CONFIG[r].icon} {RATING_CONFIG[r].label}</option>)}
+            <option value="NONE">Not rated</option>
+          </select>
+          <select style={S.inp} value={filterSource} onChange={e => { setFilterSource(e.target.value); setPage(1); }}>
+            <option value="">All Sources</option>
+            {SOURCES.map(s => <option key={s} value={s}>{s.replace(/_/g," ")}</option>)}
+          </select>
+          <select style={S.inp} value={filterGrade} onChange={e => { setFilterGrade(e.target.value); setPage(1); }}>
+            <option value="">All Grades</option>
+            {GRADES.map(g => <option key={g} value={g}>Grade {g}</option>)}
+          </select>
+          {deployraOrg && (
+            <select style={S.inp} value={filterIndustry} onChange={e => { setFilterIndustry(e.target.value); setPage(1); }}>
+              <option value="">All Domains</option>
+              {filterOptions.industries.map(i => <option key={i} value={i}>{i}</option>)}
             </select>
-            <select style={S.inp} value={filterGrade} onChange={e => { setFilterGrade(e.target.value); setPage(1); }}>
-              <option value="">All Grades</option>
-              {GRADES.map(g => <option key={g} value={g}>Grade {g}</option>)}
+          )}
+          {deployraOrg && (
+            <select style={S.inp} value={filterCity} onChange={e => { setFilterCity(e.target.value); setPage(1); }}>
+              <option value="">All Cities</option>
+              {filterOptions.cities.map(c => <option key={c} value={c}>{c}</option>)}
             </select>
-            {deployraOrg && (
-              <select style={S.inp} value={filterIndustry} onChange={e => { setFilterIndustry(e.target.value); setPage(1); }}>
-                <option value="">All Domains</option>
-                {filterOptions.industries.map(i => <option key={i} value={i}>{i}</option>)}
-              </select>
-            )}
-            {deployraOrg && (
-              <select style={S.inp} value={filterCity} onChange={e => { setFilterCity(e.target.value); setPage(1); }}>
-                <option value="">All Cities</option>
-                {filterOptions.cities.map(c => <option key={c} value={c}>{c}</option>)}
-              </select>
-            )}
-          </>}
-          <button onClick={load} style={S.ghost}><RefreshCw style={{ width: 13, height: 13 }} /></button>
-          <span className="text-xs ml-auto" style={{ color: "var(--text-ghost)" }}>{total} leads</span>
-        </div>
-      )}
+          )}
+          <span className="flex items-center gap-1 text-xs" style={{ color: "var(--text-ghost)" }} title="Date the lead was added">
+            Added
+            <input type="date" style={{ ...S.inp, padding: "6px 8px" }} value={createdFrom} max={createdTo || undefined} onChange={e => { setCreatedFrom(e.target.value); setPage(1); }} />
+            to
+            <input type="date" style={{ ...S.inp, padding: "6px 8px" }} value={createdTo} min={createdFrom || undefined} onChange={e => { setCreatedTo(e.target.value); setPage(1); }} />
+          </span>
+          {anyFilter && <button onClick={clearFilters} style={{ ...S.ghost, color: "#f87171" }}><X style={{ width: 12, height: 12 }} /> Clear</button>}
+        </>}
+        <button onClick={load} style={S.ghost}><RefreshCw style={{ width: 13, height: 13 }} /></button>
+        <span className="text-xs ml-auto" style={{ color: "var(--text-ghost)" }}>
+          {tab === "kanban" && total > leads.length ? `Showing newest ${leads.length} of ${total} leads` : `${total} leads`}
+        </span>
+      </div>
 
       {/* Content */}
       {tab === "kanban" ? (
@@ -948,10 +1071,12 @@ export default function LeadsPage() {
                     {lead.company && <p className="text-[10px] mb-1" style={{ color: "var(--text-ghost)" }}>{lead.company}</p>}
                     {lead.phone && <p className="text-[10px] flex items-center gap-1" style={{ color: "#60a5fa" }}><Phone style={{ width: 9, height: 9 }} />{lead.phone}</p>}
                     <div className="flex items-center gap-1 mt-1.5">
+                      {lead.rating && RATING_CONFIG[lead.rating] && <span style={{ fontSize: 9, padding: "1px 4px", borderRadius: 3, background: RATING_CONFIG[lead.rating].bg, color: RATING_CONFIG[lead.rating].color, fontWeight: 700 }}>{RATING_CONFIG[lead.rating].icon} {RATING_CONFIG[lead.rating].label}</span>}
                       {lead.leadGrade && <span style={{ fontSize: 9, padding: "1px 4px", borderRadius: 3, background: "#0f172a", color: GRADE_COLOR[lead.leadGrade], fontWeight: 700 }}>G{lead.leadGrade}</span>}
                       {lead.isDoNotCall && <span style={{ fontSize: 9, padding: "1px 4px", borderRadius: 3, background: "#450a0a", color: "#f87171", fontWeight: 700 }}>DNC</span>}
                       {lead.value ? <span className="ml-auto text-[10px] font-semibold" style={{ color: "#4ade80" }}>₹{lead.value.toLocaleString("en-IN")}</span> : null}
                     </div>
+                    {lead.assignedTo?.name && <p className="text-[10px] flex items-center gap-1 mt-1" style={{ color: "var(--text-ghost)" }}><User style={{ width: 9, height: 9 }} />{lead.assignedTo.name}</p>}
                   </div>
                 ))}
                 {col.leads.length === 0 && <p className="text-center text-xs py-6" style={{ color: "var(--text-ghost)" }}>No leads</p>}
@@ -974,7 +1099,7 @@ export default function LeadsPage() {
             {leads.map(lead => (
               <LeadCard key={lead.id} lead={lead} employees={employees} wbaOrg={wbaOrg}
                 onLog={() => setLogLead(lead)} onBook={() => setBookLead(lead)}
-                onEdit={() => setEditLead(lead)} onRefresh={load} />
+                onEdit={() => setEditLead(lead)} onHistory={() => setHistoryLeadId(lead.id)} onRefresh={load} />
             ))}
           </div>
           {total > 30 && (
@@ -986,12 +1111,14 @@ export default function LeadsPage() {
           )}
         </>
       )}
+      </>}
 
       {showAdd && <LeadFormModal employees={employees} campaigns={campaigns} onClose={() => { setShowAdd(false); if (searchParams.get("quickAdd")) { searchParams.delete("quickAdd"); setSearchParams(searchParams, { replace: true }); } }} onSaved={load} />}
       {editLead && <LeadFormModal lead={editLead} employees={employees} campaigns={campaigns} onClose={() => setEditLead(null)} onSaved={load} />}
       {logLead && <LogActivityModal lead={logLead} wbaOrg={coldCallWorkflow} onClose={() => setLogLead(null)} onSaved={load} />}
       {bookLead && <BookAppointmentModal lead={bookLead} onClose={() => setBookLead(null)} onSaved={load} />}
-      {showImport && <ImportModal campaigns={campaigns} onClose={() => setShowImport(false)} onImported={load} />}
+      {historyLeadId && <LeadHistoryModal leadId={historyLeadId} onClose={() => setHistoryLeadId(null)} />}
+      {showImport && <ImportModal campaigns={campaigns} employees={employees} onClose={() => setShowImport(false)} onImported={load} />}
       {showDueModal && <DueLeadsModal employees={employees} onClose={() => setShowDueModal(false)} onChanged={load} />}
     </div>
   );

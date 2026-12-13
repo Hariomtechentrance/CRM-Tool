@@ -38,6 +38,11 @@ export function isWBAAssignmentManager(email?: string | null): boolean {
   return (email ?? "").trim().toLowerCase() === WBA_ASSIGNMENT_MANAGER_EMAIL;
 }
 
+/** Who may assign WBA leads: Shubham, plus the org owner (mirrors the backend rule). */
+export function canAssignWBALeads(email?: string | null, role?: string | null): boolean {
+  return isWBAAssignmentManager(email) || role === "OWNER";
+}
+
 /** Designations offered strictly for White Band Associates (VAPT / GRC / training focused). */
 export const WBA_DESIGNATIONS = [
   "VAPT Intern",
