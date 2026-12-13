@@ -721,10 +721,6 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
   // both enforced server-side (createCarLead / updateCarLead); this just
   // keeps the form from asking for something it can't set.
   const canReassign = !isShreyaCarsOrg(activeOrg) || role === "OWNER";
-  // Older buyer-only preference fields + imported custom fields are real but
-  // rarely touched day-to-day — collapsed by default so the curated field
-  // set stays the first thing anyone sees on Edit; a chevron reveals them.
-  const [showMore, setShowMore] = useState(false);
   // Booking Details / Delivery Checklist — buyer and seller leads, kept local so
   // saving either doesn't have to close or re-fetch the whole Edit Lead modal.
   const [bookingData, setBookingData] = useState<CarBooking | null>(lead?.booking ?? null);
@@ -881,9 +877,9 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
         </div>
         {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {/* Curated field set — identical for Buyer and Seller, shown first
-              and always visible. Everything else (old buyer-only preference
-              fields, imported custom fields) lives behind "Show more fields". */}
+          {/* Curated field set — identical for Buyer and Seller, shown first.
+              Buyer preferences and imported custom fields follow below it, also
+              always visible (no "Show more fields" toggle). */}
           <div className="sm:col-span-2">
             <label style={S.label}>Name *</label>
             <input style={{ ...S.inp, width: "100%" }} value={form.name} onChange={e => setForm({ ...form, name: sanitizeAlpha(e.target.value) })} />
@@ -1097,106 +1093,101 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           </div>
         )}
 
-        <button type="button" onClick={() => setShowMore(s => !s)}
-          style={{ ...S.ghost, width: "100%", justifyContent: "center", marginTop: 14 }}>
-          {showMore ? "▲ Hide more fields" : "▼ Show more fields"}
-        </button>
-        {showMore && (
-          <div className="mt-3">
-            {form.leadType === "BUYER" && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-                <div className="sm:col-span-2" style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                  Buyer Preferences
-                </div>
-                <div><label style={S.label}>Year — From</label><YearSelect value={form.preferredYearFrom} onChange={v => setForm({ ...form, preferredYearFrom: v })} /></div>
-                <div><label style={S.label}>Year — To</label><YearSelect value={form.preferredYearTo} onChange={v => setForm({ ...form, preferredYearTo: v })} /></div>
-                <div>
-                  <label style={S.label}>Fuel Preferences</label>
-                  <MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel types…"
-                    onChange={v => setForm({ ...form, fuelPreferences: v })} />
-                </div>
-                <div>
-                  <label style={S.label}>Transmission Preferences</label>
-                  <MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission types…"
-                    onChange={v => setForm({ ...form, transmissionPreferences: v })} />
-                </div>
-                <div><label style={S.label}>Color Pref.</label><input style={{ ...S.inp, width: "100%" }} value={form.colorPreference} onChange={e => setForm({ ...form, colorPreference: e.target.value })} /></div>
-                <div>
-                  <label style={S.label}>Local / Any</label>
-                  <select style={{ ...S.inp, width: "100%" }} value={form.registrationPref} onChange={e => setForm({ ...form, registrationPref: e.target.value })}>
-                    <option value="">Select…</option>
-                    {Object.entries(REGISTRATION_PREFS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label style={S.label}>Purchase Plan</label>
-                  <select style={{ ...S.inp, width: "100%" }} value={form.purchasePlan} onChange={e => setForm({ ...form, purchasePlan: e.target.value })}>
-                    <option value="">Select…</option>
-                    {Object.entries(PURCHASE_PLANS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <label style={S.label}>Also open to</label>
-                  {extraVehicles.map((ev, i) => (
-                    <div key={i} className="grid grid-cols-2 gap-2 mb-2">
-                      <CatalogSelect value={ev.make} options={VEHICLE_MAKES} placeholder="Select make…"
-                        onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { make: v, model: "" } : r))} />
-                      <div className="flex gap-1">
-                        {modelsForMake(ev.make).length > 0 ? (
-                          <CatalogSelect value={ev.model} options={modelsForMake(ev.make)} placeholder="Select model…"
-                            onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: v } : r))} />
-                        ) : (
-                          <input style={{ ...S.inp, width: "100%" }} placeholder="Type model…" value={ev.model}
-                            onChange={e => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: e.target.value } : r))} />
-                        )}
-                        <button type="button" onClick={() => setExtraVehicles(prev => prev.filter((_, idx) => idx !== i))}
-                          style={{ ...S.ghost, padding: "0 10px", flexShrink: 0 }}>✕</button>
-                      </div>
-                    </div>
-                  ))}
-                  <button type="button" onClick={() => setExtraVehicles(prev => [...prev, { make: "", model: "" }])}
-                    style={{ ...S.ghost, fontSize: 12 }}>+ Add another car they'd consider</button>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label style={S.label}>Exchange Car?</label>
-                  <div className="flex gap-2 mb-2">
-                    {[["Yes", true], ["No", false]].map(([lbl, val]) => (
-                      <button key={lbl as string} type="button"
-                        onClick={() => setForm({ ...form, hasExchangeVehicle: val as boolean })}
-                        style={{ padding: "6px 16px", borderRadius: 8, cursor: "pointer", fontSize: 12, fontWeight: 600,
-                          border: form.hasExchangeVehicle === val ? "1px solid #38bdf8" : "1px solid var(--border)",
-                          background: form.hasExchangeVehicle === val ? "rgba(56,189,248,0.12)" : "var(--bg-hover)",
-                          color: form.hasExchangeVehicle === val ? "#38bdf8" : "var(--text-secondary)" }}>
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-                  {form.hasExchangeVehicle && (
-                    <>
-                      <input style={{ ...S.inp, width: "100%" }} placeholder="e.g. 2018 Honda City" value={form.tradeInVehicle} onChange={e => setForm({ ...form, tradeInVehicle: e.target.value })} />
-                      {onAddCounterpart && counterpartMatches.length === 0 && (
-                        <button type="button"
-                          onClick={() => void saveAndAddCounterpart()}
-                          disabled={saving || !form.name.trim()}
-                          style={{ ...S.ghost, fontSize: 12, marginTop: 8 }}>
-                          <ArrowRight style={{ width: 12, height: 12 }} /> Save & create Seller Lead for this car
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
+        {/* Buyer preferences + imported custom fields: part of the normal form */}
+        <div className="mt-3">
+          {form.leadType === "BUYER" && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
+              <div className="sm:col-span-2" style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                Buyer Preferences
               </div>
-            )}
-            {lead && (
-              // Anything a bulk import found on the sheet that isn't one of the
-              // fields above (city, down payment, insurance details, etc.) shows
-              // up here as its own labeled field — imported data isn't silently
-              // buried in the Notes box.
-              <CustomFieldRenderer entity={form.leadType === "SELLER" ? "CAR_SELLER_LEAD" : "CAR_BUYER_LEAD"} entityId={lead.id} />
-            )}
-          </div>
-        )}
+              <div><label style={S.label}>Year — From</label><YearSelect value={form.preferredYearFrom} onChange={v => setForm({ ...form, preferredYearFrom: v })} /></div>
+              <div><label style={S.label}>Year — To</label><YearSelect value={form.preferredYearTo} onChange={v => setForm({ ...form, preferredYearTo: v })} /></div>
+              <div>
+                <label style={S.label}>Fuel Preferences</label>
+                <MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel types…"
+                  onChange={v => setForm({ ...form, fuelPreferences: v })} />
+              </div>
+              <div>
+                <label style={S.label}>Transmission Preferences</label>
+                <MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission types…"
+                  onChange={v => setForm({ ...form, transmissionPreferences: v })} />
+              </div>
+              <div><label style={S.label}>Color Pref.</label><input style={{ ...S.inp, width: "100%" }} value={form.colorPreference} onChange={e => setForm({ ...form, colorPreference: e.target.value })} /></div>
+              <div>
+                <label style={S.label}>Local / Any</label>
+                <select style={{ ...S.inp, width: "100%" }} value={form.registrationPref} onChange={e => setForm({ ...form, registrationPref: e.target.value })}>
+                  <option value="">Select…</option>
+                  {Object.entries(REGISTRATION_PREFS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                </select>
+              </div>
+              <div>
+                <label style={S.label}>Purchase Plan</label>
+                <select style={{ ...S.inp, width: "100%" }} value={form.purchasePlan} onChange={e => setForm({ ...form, purchasePlan: e.target.value })}>
+                  <option value="">Select…</option>
+                  {Object.entries(PURCHASE_PLANS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label style={S.label}>Also open to</label>
+                {extraVehicles.map((ev, i) => (
+                  <div key={i} className="grid grid-cols-2 gap-2 mb-2">
+                    <CatalogSelect value={ev.make} options={VEHICLE_MAKES} placeholder="Select make…"
+                      onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { make: v, model: "" } : r))} />
+                    <div className="flex gap-1">
+                      {modelsForMake(ev.make).length > 0 ? (
+                        <CatalogSelect value={ev.model} options={modelsForMake(ev.make)} placeholder="Select model…"
+                          onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: v } : r))} />
+                      ) : (
+                        <input style={{ ...S.inp, width: "100%" }} placeholder="Type model…" value={ev.model}
+                          onChange={e => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: e.target.value } : r))} />
+                      )}
+                      <button type="button" onClick={() => setExtraVehicles(prev => prev.filter((_, idx) => idx !== i))}
+                        style={{ ...S.ghost, padding: "0 10px", flexShrink: 0 }}>✕</button>
+                    </div>
+                  </div>
+                ))}
+                <button type="button" onClick={() => setExtraVehicles(prev => [...prev, { make: "", model: "" }])}
+                  style={{ ...S.ghost, fontSize: 12 }}>+ Add another car they'd consider</button>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label style={S.label}>Exchange Car?</label>
+                <div className="flex gap-2 mb-2">
+                  {[["Yes", true], ["No", false]].map(([lbl, val]) => (
+                    <button key={lbl as string} type="button"
+                      onClick={() => setForm({ ...form, hasExchangeVehicle: val as boolean })}
+                      style={{ padding: "6px 16px", borderRadius: 8, cursor: "pointer", fontSize: 12, fontWeight: 600,
+                        border: form.hasExchangeVehicle === val ? "1px solid #38bdf8" : "1px solid var(--border)",
+                        background: form.hasExchangeVehicle === val ? "rgba(56,189,248,0.12)" : "var(--bg-hover)",
+                        color: form.hasExchangeVehicle === val ? "#38bdf8" : "var(--text-secondary)" }}>
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                {form.hasExchangeVehicle && (
+                  <>
+                    <input style={{ ...S.inp, width: "100%" }} placeholder="e.g. 2018 Honda City" value={form.tradeInVehicle} onChange={e => setForm({ ...form, tradeInVehicle: e.target.value })} />
+                    {onAddCounterpart && counterpartMatches.length === 0 && (
+                      <button type="button"
+                        onClick={() => void saveAndAddCounterpart()}
+                        disabled={saving || !form.name.trim()}
+                        style={{ ...S.ghost, fontSize: 12, marginTop: 8 }}>
+                        <ArrowRight style={{ width: 12, height: 12 }} /> Save & create Seller Lead for this car
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+          {lead && (
+            // Anything a bulk import found on the sheet that isn't one of the
+            // fields above (city, down payment, insurance details, etc.) shows
+            // up here as its own labeled field — imported data isn't silently
+            // buried in the Notes box.
+            <CustomFieldRenderer entity={form.leadType === "SELLER" ? "CAR_SELLER_LEAD" : "CAR_BUYER_LEAD"} entityId={lead.id} />
+          )}
+        </div>
         {lead && (
           <div className="flex items-center gap-2 mt-3">
             <button type="button" onClick={() => setShowBooking(true)} style={S.ghost}>
