@@ -7,7 +7,7 @@ import { useAuthStore } from "@/stores/authStore";
 import api from "@/lib/api";
 
 export default function AppLayout() {
-  const { user, isAuthenticated, organizations, activeOrg, isOrgAdmin, syncModulesFromOrg, loadModuleAccess, loadEmployeeProfile } = useAuthStore();
+  const { user, isAuthenticated, organizations, activeOrg, syncModulesFromOrg, loadModuleAccess } = useAuthStore();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
@@ -24,14 +24,13 @@ export default function AppLayout() {
     if (!isAuthenticated || !activeOrg) return;
     // Always sync moduleAccess from persisted org data first (instant, no API call)
     syncModulesFromOrg();
-    // For STAFF/VIEWER: must fetch their individual access grants from DB
-    // For OWNER/ADMIN: activeOrg.enabledModules is already the source of truth
-    // (set by login response and by Admin Panel saves), so no API call needed
-    if (!isOrgAdmin) {
-      loadModuleAccess(); // also calls loadEmployeeProfile at the end
-    } else {
-      loadEmployeeProfile(); // admins skip loadModuleAccess but still need their orgRole
-    }
+    // Then refresh from the server for every login. STAFF/VIEWER get their
+    // individual grants; OWNER/ADMIN get the org's current enabledModules —
+    // the copy saved at login goes stale when a module is switched on later
+    // (e.g. by the super admin), which left it missing from an owner's
+    // sidebar until they logged out and back in. Also loads the employee
+    // profile (orgRole) at the end.
+    loadModuleAccess();
   }, [isAuthenticated, activeOrg?.id]);
 
   // Close sidebar when route changes (mobile nav)
