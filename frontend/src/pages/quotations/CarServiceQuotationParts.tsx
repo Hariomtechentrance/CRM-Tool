@@ -24,7 +24,7 @@ export function CarServiceItemsEditor({ items, onChange, advance, inputStyle, la
             <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-primary)" }}>{c.label}{items[c.key].length > 0 ? ` · ${inr(totals.find(t => t.key === c.key)!.total)}` : ""}</span>
             <button type="button" onClick={() => add(c.key)}
               style={{ background: "rgba(99,102,241,0.1)", border: "1px solid rgba(99,102,241,0.2)", color: "#818CF8", padding: "5px 12px", borderRadius: 6, fontSize: 12, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 4 }}>
-              <Plus size={13} /> Add {c.label === "Spares / Parts" ? "spare / part" : c.label.toLowerCase()}
+              <Plus size={13} /> Add {c.key === "PARTS" ? "part" : c.label.toLowerCase()}
             </button>
           </div>
           {items[c.key].length > 0 && (

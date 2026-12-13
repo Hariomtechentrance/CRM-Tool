@@ -1,13 +1,13 @@
 // Car repair / service quotation — the format Car Resale orgs (Shreya Cars)
 // use instead of the generic product quotation: customer + vehicle details,
-// then up to three sections (Spares / Parts, Labour, Outside Work), totals,
+// then up to three sections (Parts, Labour, Outside Work — the client's own sheet), totals,
 // advance and balance, and the amount in words. A section only appears
 // (in the form and on the printed quotation) once it has an entry.
 
 export type CarCategory = "PARTS" | "LABOUR" | "OUTSIDE";
 
 export const CAR_CATEGORIES: { key: CarCategory; label: string; printLabel: string; totalLabel: string; descLabel: string; remarksLabel: string }[] = [
-  { key: "PARTS", label: "Spares / Parts", printLabel: "SPARES / PARTS", totalLabel: "Spares Total", descLabel: "Particulars", remarksLabel: "Remarks" },
+  { key: "PARTS", label: "Parts", printLabel: "PARTS", totalLabel: "Parts Total", descLabel: "Particulars", remarksLabel: "Remarks" },
   { key: "LABOUR", label: "Labour", printLabel: "LABOUR", totalLabel: "Labour Total", descLabel: "Labour Description", remarksLabel: "Remarks" },
   { key: "OUTSIDE", label: "Outside Work", printLabel: "OUTSIDE WORK", totalLabel: "Outside Work Total", descLabel: "Outside Work Description", remarksLabel: "Vendor / Remarks" },
 ];

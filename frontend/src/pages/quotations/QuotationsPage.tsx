@@ -113,7 +113,7 @@ export default function QuotationsPage() {
   const [leadHits, setLeadHits] = useState<LeadHit[]>([]);
   const [items, setItems] = useState<QItem[]>([emptyItem()]);
   // Car repair / service quotation (Car Resale orgs): vehicle details and
-  // the Spares / Labour / Outside Work sections.
+  // the Parts / Labour / Outside Work sections.
   const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
   const emptyCarDetails = () => ({ vehicleName: "", registrationNo: "", kms: "", quotationDate: today(), approvalDate: "", advance: "" });
   const [carDetails, setCarDetails] = useState(emptyCarDetails);
@@ -218,7 +218,7 @@ export default function QuotationsPage() {
     if (carsOrg) {
       const carRows = carItemsPayload(carItems);
       if (!customerName) { setError("Add the customer's name."); return; }
-      if (!carRows.length) { setError("Add at least one spare, labour or outside-work entry."); return; }
+      if (!carRows.length) { setError("Add at least one entry under Parts, Labour or Outside Work."); return; }
       const vehicle = [carDetails.vehicleName.trim(), carDetails.registrationNo.trim().toUpperCase()].filter(Boolean).join(" ");
       setSaving(true); setError("");
       try {
@@ -322,7 +322,7 @@ export default function QuotationsPage() {
     const win = window.open("", "_blank", "width=900,height=700");
     if (!win) return;
     // Car repair / service quotation: the client's own sheet layout, showing
-    // only the sections (Spares / Labour / Outside Work) that have entries.
+    // only the sections (Parts / Labour / Outside Work) that have entries.
     if (isCarServiceQuotation(q)) {
       win.document.write(carServicePrintHtml(q, activeOrg?.name));
       win.document.close();
@@ -589,7 +589,7 @@ export default function QuotationsPage() {
                     <div><label style={S.label}>Advance (₹)</label><input style={S.input} inputMode="decimal" value={carDetails.advance} onChange={e => setCarDetails(d => ({ ...d, advance: e.target.value.replace(/[^\d.]/g, "") }))} placeholder="0" /></div>
                   </div>
                   <div>
-                    <label style={S.label}>Spares, Labour & Outside Work — add entries under the sections you need; empty sections are left off the quotation</label>
+                    <label style={S.label}>Parts, Labour & Outside Work — add entries under the sections you need; empty sections are left off the quotation</label>
                     <CarServiceItemsEditor items={carItems} onChange={setCarItems} advance={parseFloat(carDetails.advance) || 0} inputStyle={S.input} labelStyle={S.label} />
                   </div>
                 </>
@@ -754,7 +754,7 @@ export default function QuotationsPage() {
                 </div>
               </div>
 
-              {/* Car repair / service quotation: grouped Spares / Labour / Outside Work */}
+              {/* Car repair / service quotation: grouped Parts / Labour / Outside Work */}
               {isCarServiceQuotation(viewQt) ? (
                 <div style={{ marginBottom: 20 }}><CarServiceView q={viewQt} /></div>
               ) : (<>
