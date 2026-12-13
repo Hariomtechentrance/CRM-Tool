@@ -8,7 +8,7 @@ name: Keep Render Awake
 #
 # Setup: add a repo variable (Settings → Secrets and variables → Actions →
 # Variables) named BACKEND_URL pointing at the deployed backend, e.g.
-#   https://flowcrm-backend.onrender.com
+#   https://crm-tool-ne6c.onrender.com
 # If unset it falls back to the value below.
 
 on:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Hit /api/health
         run: |
-          BASE="${{ vars.BACKEND_URL || 'https://flowcrm-backend.onrender.com' }}"
+          BASE="${{ vars.BACKEND_URL || 'https://crm-tool-ne6c.onrender.com' }}"
           URL="${BASE%/}/api/health"
           echo "Pinging $URL"
           # --retry rides out a cold start: up to 5 tries, backing off, and
