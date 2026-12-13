@@ -8,6 +8,10 @@ import { ok, created, badRequest, notFound, serverError, conflict, forbidden } f
 import { isWBAOrg } from "../utils/wbaOrg";
 import { JOB_ROLES } from "./org.controller";
 import { isStrongPassword } from "./auth.controller";
+import { nextEmployeeCode } from "../utils/employeeLookup";
+import { invalidateUserSecState } from "../middleware/auth";
+import { invalidateOrgCtxState } from "../middleware/orgContext";
+import { writeAuditLog, getIp } from "../utils/auditLog";
 
 const DESIGNATION_OPTIONS = [
   "Developer", "Senior Developer", "Frontend Developer", "Backend Developer", "Full Stack Developer",
@@ -29,18 +33,11 @@ const WBA_DESIGNATION_OPTIONS = [
   "CS Tutor", "Ethical Hacking Tutor",
 ];
 
-// Next EMP-#### code for an org. Same approach as finance.controller.ts's
-// generateInvoiceNumber: a single COUNT() instead of pulling every
-// employee's code for the org into Node to regex-match and scan for the
-// max. createEmployee() already guards against a collision (a manually-
-// typed or legacy non-"EMP-####" code) with its own `exists` check right
-// after calling this, same safety net generateInvoiceNumber relies on — so
-// this is not a behavior regression, just a cheaper way to derive the next
-// number.
-async function generateEmployeeCode(organizationId: string): Promise<string> {
-  const count = await prisma.employee.count({ where: { organizationId } });
-  return `EMP-${String(count + 1).padStart(4, "0")}`;
-}
+// Next free EMP-#### code for an org — COUNT()+1, stepping past any code
+// that's already taken. Plain COUNT()+1 alone used to hand out a code that
+// already existed (after a hand-typed code), and the blank-code Add Employee
+// then failed with "Employee code already exists" for no visible reason.
+const generateEmployeeCode = nextEmployeeCode;
 
 const employeeSchema = z.object({
   employeeCode:  z.string().min(1).max(20).optional(), // blank → auto-generated (EMP-####)
@@ -1018,11 +1015,71 @@ export async function getDesignations(req: OrgRequest, res: Response): Promise<v
 }
 
 // ── Delete employee ─────────────────────────────────────────
+// ── Terminate ────────────────────────────────────────────────
+// Terminating someone also ends their access to this organization — before,
+// it only flipped the HR status and their login kept working (a terminated
+// employee could still sign in and see every lead). Same access removal as
+// Settings → Team → Remove: membership off, module grants dropped, and if
+// this org was their only one, the login is disabled and its email freed so
+// they can be re-hired later with the same address. The HR record and
+// everything they authored stay, attributed by name.
 export async function deleteEmployee(req: OrgRequest, res: Response): Promise<void> {
   try {
-    const existing = await prisma.employee.findFirst({ where: { id: req.params.id as string, organizationId: req.organizationId! } });
+    const orgId = req.organizationId!;
+    const existing = await prisma.employee.findFirst({ where: { id: req.params.id as string, organizationId: orgId } });
     if (!existing) { notFound(res, "Employee not found"); return; }
-    await prisma.employee.update({ where: { id: req.params.id as string }, data: { status: "TERMINATED" } });
-    ok(res, null, "Employee terminated");
+
+    const userId = existing.userId;
+    const member = userId
+      ? await prisma.organizationMember.findUnique({
+          where: { userId_organizationId: { userId, organizationId: orgId } },
+          select: { role: true, isActive: true },
+        })
+      : null;
+
+    if (userId && userId === req.userId) { badRequest(res, "You cannot terminate yourself"); return; }
+    if (member?.role === MemberRole.OWNER) { forbidden(res, "The organization owner can't be terminated"); return; }
+    // A Manager can terminate staff, but not another manager or an admin —
+    // that would let them lock a senior login out.
+    const callerIsAdmin = req.memberRole === MemberRole.OWNER || req.memberRole === MemberRole.ADMIN;
+    if (member && !callerIsAdmin && (member.role === MemberRole.ADMIN || member.role === MemberRole.MANAGER)) {
+      forbidden(res, "Only the Owner or an Admin can terminate a manager or admin"); return;
+    }
+
+    await prisma.employee.update({
+      where: { id: existing.id },
+      data: { status: "TERMINATED", leavingDate: existing.leavingDate ?? new Date() },
+    });
+
+    let loginBlocked = false;
+    if (userId && member) {
+      await prisma.$transaction([
+        prisma.organizationMember.update({
+          where: { userId_organizationId: { userId, organizationId: orgId } },
+          data: { isActive: false },
+        }),
+        prisma.userModuleAccess.deleteMany({ where: { userId, organizationId: orgId } }),
+      ]);
+      const user = await prisma.user.findUnique({ where: { id: userId }, select: { isSuperAdmin: true, isActive: true } });
+      const otherOrgs = await prisma.organizationMember.count({ where: { userId, isActive: true, organizationId: { not: orgId } } });
+      if (user && !user.isSuperAdmin && otherOrgs === 0) {
+        await prisma.$transaction([
+          prisma.user.update({ where: { id: userId }, data: { isActive: false, email: `deleted-${userId}@removed.invalid` } }),
+          prisma.refreshToken.deleteMany({ where: { userId } }),
+          prisma.userSession.deleteMany({ where: { userId } }),
+        ]);
+      }
+      invalidateUserSecState(userId);
+      invalidateOrgCtxState(userId, orgId);
+      loginBlocked = true;
+    }
+
+    writeAuditLog({
+      organizationId: orgId, userId: req.userId, userEmail: req.userEmail,
+      action: "EMPLOYEE_TERMINATED", resource: "Employee", resourceId: existing.id,
+      description: `Terminated ${existing.name}${loginBlocked ? " and blocked their login" : ""}`,
+      ipAddress: getIp(req as any),
+    });
+    ok(res, { loginBlocked }, loginBlocked ? "Employee terminated and login blocked" : "Employee terminated");
   } catch (e) { serverError(res, e); }
 }

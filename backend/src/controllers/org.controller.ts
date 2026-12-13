@@ -16,6 +16,7 @@ import { sendEmail, inviteEmailTemplate } from "../utils/email";
 import { isStrongPassword } from "./auth.controller";
 import { invalidateUserSecState } from "../middleware/auth";
 import { writeAuditLog, getIp } from "../utils/auditLog";
+import { nextEmployeeCode } from "../utils/employeeLookup";
 import { hashToken } from "../utils/tokenHash";
 import { signAccessToken, signRefreshToken, getRefreshExpiryDate } from "../lib/jwt";
 import { setAuthCookies } from "../lib/authCookies";
@@ -750,7 +751,7 @@ export async function createOrgEmployee(req: OrgRequest, res: Response): Promise
     }
 
     const hash = await bcrypt.hash(password!, 12);
-    const employeeCount = await prisma.employee.count({ where: { organizationId: req.organizationId! } });
+    const employeeCode = await nextEmployeeCode(req.organizationId!);
 
     const result = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
@@ -767,7 +768,7 @@ export async function createOrgEmployee(req: OrgRequest, res: Response): Promise
       const employee = await tx.employee.create({
         data: {
           organizationId: req.organizationId!,
-          employeeCode: `EMP-${String(employeeCount + 1).padStart(4, "0")}`,
+          employeeCode,
           name: name.trim(),
           email: normalizedEmail,
           phone: phone || null,

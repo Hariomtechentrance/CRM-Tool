@@ -378,8 +378,14 @@ export default function HRPage() {
   };
 
   const terminateEmployee = async (emp: Employee) => {
-    if (!confirm(`Terminate ${emp.name}? This will set their status to TERMINATED.`)) return;
-    try { await api.delete(`/hr/${emp.id}`); loadBase(); } catch { alert("Failed to terminate employee"); }
+    if (!confirm(`Terminate ${emp.name}?\n\nTheir status becomes TERMINATED and, if they have a login, it is blocked straight away — they're signed out and can't sign in to this organization again. Their past work and records stay.`)) return;
+    try {
+      const r = await api.delete(`/hr/${emp.id}`);
+      loadBase();
+      if (r.data?.data?.loginBlocked) alert(`${emp.name} has been terminated and their login blocked.`);
+    } catch (e) {
+      alert((e as { response?: { data?: { message?: string } } }).response?.data?.message ?? "Failed to terminate employee");
+    }
   };
 
   // Salary preview calculation (client-side, mirrors backend logic)

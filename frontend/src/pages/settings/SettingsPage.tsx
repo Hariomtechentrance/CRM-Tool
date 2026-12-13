@@ -349,9 +349,17 @@ export default function SettingsPage() {
         <div style={S.card}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
             <div style={S.section as React.CSSProperties}>Team Members</div>
-            <button onClick={() => setShowAddEmployee(true)} style={{ ...S.btn, padding: "7px 14px", display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-              <Plus size={13} /> Add Employee
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              {/* Module access per person lives in the Admin panel, which some
+                  organizations (e.g. WBA) don't show in the sidebar. */}
+              <button onClick={() => navigate("/admin/access")} title="Choose which modules each person can open"
+                style={{ background: "var(--bg-hover)", border: "1px solid var(--border)", color: "var(--text-secondary)", borderRadius: 8, padding: "7px 14px", display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                <KeyRound size={13} /> Module access
+              </button>
+              <button onClick={() => setShowAddEmployee(true)} style={{ ...S.btn, padding: "7px 14px", display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                <Plus size={13} /> Add Employee
+              </button>
+            </div>
           </div>
           {members.length === 0 ? (
             <div style={{ textAlign: "center", color: "var(--text-ghost)", padding: 32 }}>No team members yet.</div>
