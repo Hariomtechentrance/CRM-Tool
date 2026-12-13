@@ -3,7 +3,7 @@ import { authenticate } from "../middleware/auth";
 import { requireOrgContext } from "../middleware/orgContext";
 import { requireModuleAccess } from "../middleware/requireModuleAccess";
 import {
-  listProjects, getProject, createProject, updateProject,
+  listProjects, getProject, createProject, updateProject, deleteProject,
   addMember, removeMember,
   listOpportunities, convertOpportunity,
   getMyProjects, getMyAccessLevel,
@@ -25,6 +25,7 @@ router.post("/projects",                      createProject);
 router.get("/projects/my",                    getMyProjects);
 router.get("/projects/:id",                   getProject);
 router.put("/projects/:id",                   updateProject);
+router.delete("/projects/:id",                deleteProject);
 router.post("/projects/:id/members",          addMember);
 router.delete("/projects/:id/members/:memberId", removeMember);
 

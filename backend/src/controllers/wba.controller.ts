@@ -2,7 +2,44 @@ import { Response } from "express";
 import { prisma } from "../lib/prisma";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, created, notFound, badRequest, serverError, forbidden } from "../utils/response";
-import { MemberRole } from "@prisma/client";
+import { getEmployeeIdForUser } from "../utils/employeeLookup";
+import { writeAuditLog, getIp } from "../utils/auditLog";
+import { MemberRole, Prisma } from "@prisma/client";
+
+const WBA_CATEGORY_VALUES = ["VAPT", "GRC", "SOC", "DIGITAL_FORENSICS", "AWARENESS_TRAINING", "COACHING"];
+const WBA_STATUS_VALUES = ["NOT_STARTED", "STARTED", "ABOUT_TO_COMPLETE", "AWAITING_CLIENT_CONFIRMATION", "COMPLETED"];
+
+// "" / null / undefined → null; anything else must parse as a real date.
+// Returns undefined for an unparseable value so the caller can 400 on it
+// instead of letting `new Date("garbage")` reach Prisma as a raw 500.
+function parseOptionalDate(v: unknown): Date | null | undefined {
+  if (v === undefined || v === null || v === "") return null;
+  const d = new Date(String(v));
+  return isNaN(d.getTime()) ? undefined : d;
+}
+
+type MemberInput = { employeeId: string; employeeDeadline?: string };
+
+// Every employeeId in a create/convert `members` list must be an employee of
+// THIS org — addMember already checked that, but the bulk paths didn't, so a
+// foreign employee id could be attached to a project. Returns the rows to
+// create, or an error message.
+async function verifyMembers(orgId: string, members: unknown): Promise<{ rows: { employeeId: string; employeeDeadline: Date | null }[] } | { error: string }> {
+  if (members === undefined || members === null) return { rows: [] };
+  if (!Array.isArray(members)) return { error: "members must be a list" };
+  const list = members as MemberInput[];
+  const ids = [...new Set(list.map((m) => m?.employeeId).filter((x): x is string => typeof x === "string" && x.length > 0))];
+  if (ids.length !== list.length) return { error: "Each team member needs a valid employee" };
+  const found = await prisma.employee.count({ where: { id: { in: ids }, organizationId: orgId } });
+  if (found !== ids.length) return { error: "One or more team members aren't employees of this organization" };
+  const rows: { employeeId: string; employeeDeadline: Date | null }[] = [];
+  for (const m of list) {
+    const d = parseOptionalDate(m.employeeDeadline);
+    if (d === undefined) return { error: "A team member's deadline is not a valid date" };
+    rows.push({ employeeId: m.employeeId, employeeDeadline: d });
+  }
+  return { rows };
+}
 
 // ── Access levels ────────────────────────────────────────────────
 // WBA's permission model is deliberately NOT the generic platform role
@@ -32,10 +69,11 @@ type WBALevel = "OWNER" | "PM" | "LEADERSHIP" | "STAFF";
 async function getAccessLevel(req: OrgRequest): Promise<WBALevel> {
   if (req.memberRole === MemberRole.OWNER) return "OWNER";
 
-  const employee = await prisma.employee.findFirst({
-    where: { organizationId: req.organizationId!, userId: req.userId! },
-    select: { orgRole: true },
-  });
+  // Prefer the ACTIVE record — a login can be linked to an old terminated
+  // Employee row as well as its current one.
+  const employee =
+    await prisma.employee.findFirst({ where: { organizationId: req.organizationId!, userId: req.userId!, status: "ACTIVE" }, select: { orgRole: true }, orderBy: { createdAt: "desc" } })
+    ?? await prisma.employee.findFirst({ where: { organizationId: req.organizationId!, userId: req.userId! }, select: { orgRole: true }, orderBy: { createdAt: "desc" } });
 
   if (employee?.orgRole === "PROJECT_MANAGER") return "PM";
   if (employee?.orgRole === "MANAGEMENT" || employee?.orgRole === "MANAGER") return "LEADERSHIP";
@@ -62,8 +100,7 @@ const PROJECT_INCLUDE = {
 };
 
 async function currentEmployeeId(organizationId: string, userId: string): Promise<string | null> {
-  const emp = await prisma.employee.findFirst({ where: { organizationId, userId }, select: { id: true } });
-  return emp?.id ?? null;
+  return getEmployeeIdForUser(userId, organizationId);
 }
 
 // ── My access level — lets the frontend adapt its UI ─────────────
@@ -157,6 +194,17 @@ export async function createProject(req: OrgRequest, res: Response): Promise<voi
       badRequest(res, "projectName, clientName and category are required");
       return;
     }
+    if (!WBA_CATEGORY_VALUES.includes(category)) { badRequest(res, "Pick a valid service category"); return; }
+    const deadline = parseOptionalDate(clientDeadline);
+    if (deadline === undefined) { badRequest(res, "Client deadline is not a valid date"); return; }
+    // Members are only honoured from the owner / PM (see below) — verify them
+    // only then, so anyone else's stray list is still simply ignored.
+    let memberRows: { employeeId: string; employeeDeadline: Date | null }[] = [];
+    if (CAN_WRITE.includes(level)) {
+      const checked = await verifyMembers(orgId, members);
+      if ("error" in checked) { badRequest(res, checked.error); return; }
+      memberRows = checked.rows;
+    }
 
     // Never trust a client-supplied partyId/quotationId at face value — verify
     // it actually belongs to this org before linking, or a cross-tenant id
@@ -182,18 +230,11 @@ export async function createProject(req: OrgRequest, res: Response): Promise<voi
         description: description || null,
         category: category as any,
         resources: resources || null,
-        clientDeadline: clientDeadline ? new Date(clientDeadline) : null,
+        clientDeadline: deadline,
         partyId: verifiedPartyId,
         quotationId: verifiedQuotationId,
         createdById: req.userId!,
-        members: {
-          create: CAN_WRITE.includes(level)
-            ? (members || []).map((m) => ({
-                employeeId: m.employeeId,
-                employeeDeadline: m.employeeDeadline ? new Date(m.employeeDeadline) : null,
-              }))
-            : [],
-        },
+        members: { create: memberRows },
       },
       include: PROJECT_INCLUDE,
     });
@@ -221,6 +262,13 @@ export async function updateProject(req: OrgRequest, res: Response): Promise<voi
     const { projectName, clientName, description, category, status, resources, clientDeadline, partyId } =
       req.body as Record<string, any>;
 
+    if (category !== undefined && !WBA_CATEGORY_VALUES.includes(category)) { badRequest(res, "Pick a valid service category"); return; }
+    if (status !== undefined && !WBA_STATUS_VALUES.includes(status)) { badRequest(res, "Pick a valid project status"); return; }
+    if (projectName !== undefined && !String(projectName).trim()) { badRequest(res, "Project name can't be empty"); return; }
+    if (clientName !== undefined && !String(clientName).trim()) { badRequest(res, "Client name can't be empty"); return; }
+    const deadline = clientDeadline !== undefined ? parseOptionalDate(clientDeadline) : null;
+    if (deadline === undefined) { badRequest(res, "Client deadline is not a valid date"); return; }
+
     let verifiedPartyId: string | null | undefined = undefined;
     if (partyId !== undefined) {
       if (partyId) {
@@ -241,7 +289,7 @@ export async function updateProject(req: OrgRequest, res: Response): Promise<voi
         ...(category !== undefined && { category }),
         ...(status !== undefined && { status }),
         ...(resources !== undefined && { resources: resources || null }),
-        ...(clientDeadline !== undefined && { clientDeadline: clientDeadline ? new Date(clientDeadline) : null }),
+        ...(clientDeadline !== undefined && { clientDeadline: deadline }),
         ...(verifiedPartyId !== undefined && { partyId: verifiedPartyId }),
       },
       include: PROJECT_INCLUDE,
@@ -269,11 +317,13 @@ export async function addMember(req: OrgRequest, res: Response): Promise<void> {
 
     const employee = await prisma.employee.findFirst({ where: { id: employeeId, organizationId: orgId } });
     if (!employee) { notFound(res, "Employee not found"); return; }
+    const memberDeadline = parseOptionalDate(employeeDeadline);
+    if (memberDeadline === undefined) { badRequest(res, "Deadline is not a valid date"); return; }
 
     const member = await prisma.wBAProjectMember.upsert({
       where: { wbaProjectId_employeeId: { wbaProjectId: id, employeeId } },
-      create: { wbaProjectId: id, employeeId, employeeDeadline: employeeDeadline ? new Date(employeeDeadline) : null },
-      update: { employeeDeadline: employeeDeadline ? new Date(employeeDeadline) : null },
+      create: { wbaProjectId: id, employeeId, employeeDeadline: memberDeadline },
+      update: { employeeDeadline: memberDeadline },
       include: { employee: { select: { id: true, name: true, designation: true } } },
     });
 
@@ -307,6 +357,11 @@ export async function removeMember(req: OrgRequest, res: Response): Promise<void
 // project yet — this is the Sales → PM handoff surface.
 export async function listOpportunities(req: OrgRequest, res: Response): Promise<void> {
   try {
+    // Accepted quotations carry client names and amounts — only the tiers
+    // that see every project (owner / PM / leadership) get this queue, the
+    // same people the Service Delivery page shows it to.
+    const level = await getAccessLevel(req);
+    if (!CAN_SEE_ALL.includes(level)) { forbidden(res, "Only the owner, Project Manager or leadership can see this queue."); return; }
     const orgId = req.organizationId!;
     const quotations = await prisma.quotation.findMany({
       where: { organizationId: orgId, status: "ACCEPTED", wbaProject: null },
@@ -333,6 +388,11 @@ export async function convertOpportunity(req: OrgRequest, res: Response): Promis
     };
 
     if (!category) { badRequest(res, "category is required"); return; }
+    if (!WBA_CATEGORY_VALUES.includes(category)) { badRequest(res, "Pick a valid service category"); return; }
+    const deadline = parseOptionalDate(clientDeadline);
+    if (deadline === undefined) { badRequest(res, "Client deadline is not a valid date"); return; }
+    const checked = await verifyMembers(orgId, members);
+    if ("error" in checked) { badRequest(res, checked.error); return; }
 
     const quotation = await prisma.quotation.findFirst({
       where: { id: quotationId, organizationId: orgId, status: "ACCEPTED" },
@@ -350,23 +410,44 @@ export async function convertOpportunity(req: OrgRequest, res: Response): Promis
         clientName: quotation.party?.name || "Unknown client",
         category: category as any,
         resources: resources || null,
-        clientDeadline: clientDeadline ? new Date(clientDeadline) : null,
+        clientDeadline: deadline,
         partyId: quotation.partyId,
         quotationId: quotation.id,
         createdById: req.userId!,
-        members: {
-          create: CAN_WRITE.includes(level)
-            ? (members || []).map((m) => ({
-                employeeId: m.employeeId,
-                employeeDeadline: m.employeeDeadline ? new Date(m.employeeDeadline) : null,
-              }))
-            : [],
-        },
+        members: { create: checked.rows },
       },
       include: PROJECT_INCLUDE,
     });
 
     created(res, project);
+  } catch (err) {
+    // Two clicks racing past the alreadyConverted check both reach create();
+    // the unique quotationId rejects the second — say so instead of a 500.
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      badRequest(res, "This quotation has already been converted to a project"); return;
+    }
+    serverError(res, err);
+  }
+}
+
+// ── Delete a project ────────────────────────────────────────────
+// For a project created by mistake. Owner / PM only — the same people who
+// can edit one. Its team assignments go with it; the client (party) and any
+// quotation it came from are left untouched.
+export async function deleteProject(req: OrgRequest, res: Response): Promise<void> {
+  try {
+    const level = await getAccessLevel(req);
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the Project Manager or the org owner can delete a project."); return; }
+    const orgId = req.organizationId!;
+    const id = req.params.id as string;
+    const project = await prisma.wBAProject.findFirst({ where: { id, organizationId: orgId }, select: { id: true, projectName: true } });
+    if (!project) { notFound(res, "Project not found"); return; }
+    await prisma.$transaction([
+      prisma.wBAProjectMember.deleteMany({ where: { wbaProjectId: id } }),
+      prisma.wBAProject.delete({ where: { id } }),
+    ]);
+    writeAuditLog({ organizationId: orgId, userId: req.userId, userEmail: req.userEmail, action: "WBA_PROJECT_DELETED", resource: "WBAProject", resourceId: id, description: `Deleted project "${project.projectName}"`, ipAddress: getIp(req as any) });
+    ok(res, { deleted: true }, "Project deleted");
   } catch (err) {
     serverError(res, err);
   }

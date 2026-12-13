@@ -330,7 +330,17 @@ function AssignTeamModal({ project, onClose, onChanged }: { project: WBAProject;
 // ── Project card ─────────────────────────────────────────────────
 function ProjectCard({ project, level, myEmployeeId, onChanged }: { project: WBAProject; level: WBALevel; myEmployeeId: string | null; onChanged: () => void }) {
   const [showAssign, setShowAssign] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const catLabel = WBA_CATEGORIES[project.category] || project.category;
+
+  // For a project created by mistake — owner / PM only (enforced server-side too).
+  const handleDelete = async () => {
+    if (!window.confirm(`Delete the project "${project.projectName}"? Its team assignments are removed too. The client stays in CRM.`)) return;
+    setDeleting(true);
+    try { await api.delete(`/wba/projects/${project.id}`); onChanged(); }
+    catch (e) { window.alert((e as { response?: { data?: { message?: string } } }).response?.data?.message ?? "Could not delete the project"); }
+    finally { setDeleting(false); }
+  };
   const myDeadline = project.members.find(m => m.employee.id === myEmployeeId)?.employeeDeadline;
 
   return (
@@ -376,6 +386,12 @@ function ProjectCard({ project, level, myEmployeeId, onChanged }: { project: WBA
           <button onClick={() => setShowAssign(true)}
             style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "#2FB8A6", background: "none", border: "1px dashed rgba(47,184,166,0.4)", borderRadius: 99, padding: "2px 9px", cursor: "pointer" }}>
             <UserPlus size={12} /> Assign team
+          </button>
+        )}
+        {CAN_WRITE.includes(level) && (
+          <button onClick={handleDelete} disabled={deleting} title="Delete this project"
+            style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "#f87171", background: "none", border: "none", cursor: deleting ? "default" : "pointer", padding: "2px 4px", opacity: deleting ? 0.5 : 1 }}>
+            <Trash2 size={12} /> {deleting ? "Deleting…" : "Delete"}
           </button>
         )}
       </div>
