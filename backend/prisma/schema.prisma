@@ -37,6 +37,7 @@ model User {
   memberships                OrganizationMember[]
   refreshTokens              RefreshToken[]
   sessions                   UserSession[]
+  loginEvents                LoginEvent[]
   apiKeys                    ApiKey[]
   communications             Communication[]
   carLeadActivities          CarLeadActivity[]
@@ -121,118 +122,130 @@ enum EmailProvider {
 }
 
 model RefreshToken {
-  id        String   @id @default(cuid())
-  token     String   @unique
-  userId    String
-  expiresAt DateTime
-  createdAt DateTime @default(now())
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id           String    @id @default(cuid())
+  token        String    @unique
+  userId       String
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
+  // The device (UserSession) this token belongs to. Every rotation keeps it,
+  // so a device stays one session for its whole life. Null = issued before
+  // the device limit existed; adopted into a session on its next refresh.
+  sessionId    String?
+  // Set when this token was rotated: the id of the token that replaced it.
+  // Kept (one generation only) so a client whose refresh response was lost
+  // can still present it once instead of being logged out.
+  replacedById String?
+  rotatedAt    DateTime?
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([token])
+  @@index([sessionId])
 }
 
 model Organization {
-  id                 String               @id @default(cuid())
-  name               String
-  slug               String               @unique
-  businessType       BusinessType         @default(IMPORT_EXPORT)
-  email              String?
-  phone              String?
-  address            String?
-  city               String?
-  state              String?
-  country            String               @default("IN")
-  pincode            String?
-  currency           String               @default("INR")
-  taxId              String?
-  gstStateCode       String?
-  iecCode            String?
-  panNumber          String?
-  logo               String?
-  website            String?
-  brandingColor      String?
-  complianceConfig   Json?
-  enabledModules     String[]             @default([])
+  id                      String                   @id @default(cuid())
+  name                    String
+  slug                    String                   @unique
+  businessType            BusinessType             @default(IMPORT_EXPORT)
+  email                   String?
+  phone                   String?
+  address                 String?
+  city                    String?
+  state                   String?
+  country                 String                   @default("IN")
+  pincode                 String?
+  currency                String                   @default("INR")
+  taxId                   String?
+  gstStateCode            String?
+  iecCode                 String?
+  panNumber               String?
+  logo                    String?
+  website                 String?
+  brandingColor           String?
+  complianceConfig        Json?
+  enabledModules          String[]                 @default([])
   // Quick-add names for the Cars module's "Assign To" fields — cosmetic
   // labels any Cars-section staff can add on the fly (not real Employee
   // records, no login/role implications). See cars.controller.ts.
-  carsAssigneeLabels String[]             @default([])
+  carsAssigneeLabels      String[]                 @default([])
   // Same idea as carsAssigneeLabels, for the "Lead Source" dropdown on a
   // Buyer/Seller Lead — a quick-add label selecting it stores
   // CarLead.source="OTHER" + sourceOther=<this label> under the hood, so no
   // enum migration is needed as the list grows. See cars.controller.ts
   // listCarsSourceLabels/addCarsSourceLabel.
-  carsSourceLabels   String[]             @default([])
-  isActive           Boolean              @default(true)
-  plan               String               @default("FREE")
-  planExpiresAt      DateTime?
-  adminNotes         String?
-  createdAt          DateTime             @default(now())
-  updatedAt          DateTime             @updatedAt
-  invites            OrgInvite[]
-  members            OrganizationMember[]
-  parties            Party[]
-  contacts           Contact[]
-  communications     Communication[]
-  productCategories  ProductCategory[]
-  products           Product[]
-  stockMovements     StockMovement[]
-  warehouses         Warehouse[]
-  purchaseOrders     PurchaseOrder[]
-  salesOrders        SalesOrder[]
-  shipments          Shipment[]
-  invoices           Invoice[]
-  payments           Payment[]
-  employees          Employee[]
-  attendances        Attendance[]
-  payrolls           Payroll[]
-  leaveRequests      LeaveRequest[]
-  projects           Project[]
-  tasks              Task[]
-  leads              Lead[]
-  campaigns          Campaign[]
-  supportTickets     SupportTicket[]
-  tradeDocuments     TradeDocument[]
-  collections        Collection[]
-  posSessions        POSSession[]
-  stockTransfers     StockTransfer[]
-  auditLogs          AuditLog[]
-  userModuleAccess   UserModuleAccess[]
-  accessRequests     AccessRequest[]
-  moduleRequests     OrgModuleRequest[]
-  goodsEntries       GoodsEntry[]
-  emailLogs          EmailLog[]
-  emailTemplates     EmailTemplate[]
-  deals              Deal[]
-  quotations         Quotation[]
-  documents          Document[]
-  notifications      Notification[]
-  recurringInvoices  RecurringInvoice[]
-  leaveBalances      LeaveBalance[]
-  productBatches     ProductBatch[]
-  recordComments     RecordComment[]
-  tdsEntries         TDSEntry[]
-  budgets            Budget[]
-  boms               BOM[]
-  workOrders         WorkOrder[]
-  exchangeRates      ExchangeRate[]
-  bankTransactions   BankTransaction[]
-  webhooks           WebhookEndpoint[]
-  sprints            Sprint[]
-  performanceGoals   PerformanceGoal[]
-  performanceReviews PerformanceReview[]
-  expenses           Expense[]
-  shifts             Shift[]
-  appointments       Appointment[]
-  automationRules    LeadAutomationRule[]
-  whatsappConfig     WhatsAppConfig?
-  whatsappMessages   WhatsAppMessage[]
+  carsSourceLabels        String[]                 @default([])
+  // Makes / models / variants someone typed manually in a Cars form — { makes: [], models: { <make>: [] }, variants: { <model>: [] } } — offered in the dropdowns next time.
+  carsCustomCatalog       Json?
+  isActive                Boolean                  @default(true)
+  plan                    String                   @default("FREE")
+  planExpiresAt           DateTime?
+  adminNotes              String?
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  invites                 OrgInvite[]
+  members                 OrganizationMember[]
+  parties                 Party[]
+  contacts                Contact[]
+  communications          Communication[]
+  productCategories       ProductCategory[]
+  products                Product[]
+  stockMovements          StockMovement[]
+  warehouses              Warehouse[]
+  purchaseOrders          PurchaseOrder[]
+  salesOrders             SalesOrder[]
+  shipments               Shipment[]
+  invoices                Invoice[]
+  payments                Payment[]
+  employees               Employee[]
+  attendances             Attendance[]
+  payrolls                Payroll[]
+  leaveRequests           LeaveRequest[]
+  projects                Project[]
+  tasks                   Task[]
+  leads                   Lead[]
+  campaigns               Campaign[]
+  supportTickets          SupportTicket[]
+  tradeDocuments          TradeDocument[]
+  collections             Collection[]
+  posSessions             POSSession[]
+  stockTransfers          StockTransfer[]
+  auditLogs               AuditLog[]
+  userModuleAccess        UserModuleAccess[]
+  accessRequests          AccessRequest[]
+  moduleRequests          OrgModuleRequest[]
+  goodsEntries            GoodsEntry[]
+  emailLogs               EmailLog[]
+  emailTemplates          EmailTemplate[]
+  deals                   Deal[]
+  quotations              Quotation[]
+  documents               Document[]
+  notifications           Notification[]
+  recurringInvoices       RecurringInvoice[]
+  leaveBalances           LeaveBalance[]
+  productBatches          ProductBatch[]
+  recordComments          RecordComment[]
+  tdsEntries              TDSEntry[]
+  budgets                 Budget[]
+  boms                    BOM[]
+  workOrders              WorkOrder[]
+  exchangeRates           ExchangeRate[]
+  bankTransactions        BankTransaction[]
+  webhooks                WebhookEndpoint[]
+  sprints                 Sprint[]
+  performanceGoals        PerformanceGoal[]
+  performanceReviews      PerformanceReview[]
+  expenses                Expense[]
+  shifts                  Shift[]
+  appointments            Appointment[]
+  automationRules         LeadAutomationRule[]
+  whatsappConfig          WhatsAppConfig?
+  whatsappMessages        WhatsAppMessage[]
   whatsappBookingSessions WhatsAppBookingSession[]
-  leadForms          LeadForm[]
-  apiKeys            ApiKey[]
-  ipAllowlist        OrgIpAllowlist[]
-  orgPermissions     OrgPermission[]
+  leadForms               LeadForm[]
+  apiKeys                 ApiKey[]
+  ipAllowlist             OrgIpAllowlist[]
+  orgPermissions          OrgPermission[]
 
   // Phase 1 — IT Sector
   bugs                Bug[]
@@ -2582,24 +2595,59 @@ model LeadFormSubmission {
 // ─────────────────────────────────────────────────────────────
 
 model UserSession {
-  id           String   @id @default(cuid())
+  id           String    @id @default(cuid())
   userId       String
-  tokenId      String?  @unique
+  tokenId      String?   @unique
   device       String?
   browser      String?
   os           String?
   ipAddress    String?
   city         String?
+  region       String?
   country      String?
-  isCurrent    Boolean  @default(false)
-  lastActiveAt DateTime @default(now())
-  createdAt    DateTime @default(now())
-  isActive     Boolean  @default(true)
+  isCurrent    Boolean   @default(false)
+  lastActiveAt DateTime  @default(now())
+  createdAt    DateTime  @default(now())
+  isActive     Boolean   @default(true)
+  // Random id the browser keeps in localStorage — logging in again from the
+  // same browser replaces its old session instead of using another device slot.
+  deviceId     String?
+  endedAt      DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([tokenId])
+  @@index([userId, deviceId])
+}
+
+// One row per sign-in related event (successful login, wrong password, refused
+// 4th device, logout, device signed out by an admin, password reset by an
+// admin). Separate from AuditLog because these happen before an organisation
+// is chosen. Location is looked up from the IP address (approximate).
+model LoginEvent {
+  id        String   @id @default(cuid())
+  userId    String?
+  email     String   @default("")
+  // LOGIN | LOGIN_FAILED | DEVICE_LIMIT | LOGOUT | SIGNED_OUT | SESSION_REPLAYED | PASSWORD_RESET
+  event     String
+  // password | password_2fa | email_otp | phone_otp | phone_2fa | google | invite
+  method    String?
+  detail    String?
+  sessionId String?
+  ipAddress String?
+  city      String?
+  region    String?
+  country   String?
+  browser   String?
+  os        String?
+  device    String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
 }
 
 // ─────────────────────────────────────────────────────────────

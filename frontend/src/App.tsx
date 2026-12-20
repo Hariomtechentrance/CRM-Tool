@@ -12,7 +12,7 @@ import { ShortcutsProvider } from "@/contexts/ShortcutsContext";
 // actually visited, instead of every industry module shipping in one bundle
 // for every visitor (including someone just trying to reach the login page).
 const LoginPage = lazy(() => import("@/pages/auth/LoginPage"));
-const CreateOrgPage = lazy(() => import("@/pages/auth/CreateOrgPage"));
+const NoOrganizationPage = lazy(() => import("@/pages/auth/NoOrganizationPage"));
 const AcceptInvitePage = lazy(() => import("@/pages/auth/AcceptInvitePage"));
 const VerifyEmailPage = lazy(() => import("@/pages/auth/VerifyEmailPage"));
 const ResetPasswordPage = lazy(() => import("@/pages/auth/ResetPasswordPage"));
@@ -151,7 +151,9 @@ export default function App() {
         <Route path="/book/:orgSlug"         element={<BookAppointmentPage />} />
         <Route path="/login"          element={<LoginPage />} />
         <Route path="/register"       element={<Navigate to="/login" replace />} />
-        <Route path="/create-org"     element={<CreateOrgPage />} />
+        {/* Organisations are created in the super-admin panel only. */}
+        <Route path="/create-org"     element={<Navigate to="/no-organization" replace />} />
+        <Route path="/no-organization" element={<NoOrganizationPage />} />
         <Route path="/accept-invite"   element={<AcceptInvitePage />} />
         <Route path="/verify-email"    element={<VerifyEmailPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />

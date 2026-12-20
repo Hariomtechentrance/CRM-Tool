@@ -35,9 +35,14 @@ export function replayGuard(req: Request, res: Response, next: NextFunction): vo
 
   const drift = Math.abs(Date.now() - ts);
   if (drift > WINDOW_MS) {
+    // Usually not an attack at all: the computer's clock is wrong. serverTime
+    // lets the app correct for it and retry (see frontend lib/api.ts), so a
+    // PC with a bad clock no longer fails every login and token refresh.
     res.status(400).json({
       success: false,
-      message: "Request timestamp expired. Possible replay attack — resend with a current timestamp.",
+      code: "CLOCK_SKEW",
+      serverTime: Date.now(),
+      message: "This computer's date/time looks wrong. Please correct the clock and try again.",
     });
     return;
   }

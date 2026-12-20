@@ -5,3 +5,6 @@ generated/
 prisma/generated/
 *.log
 src/scripts/_tmpSA.ts
+
+# Login-location database, downloaded at build time (scripts/fetch-geoip.mjs)
+geoip/

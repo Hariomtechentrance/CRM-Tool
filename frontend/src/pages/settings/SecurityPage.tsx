@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { useAuthStore } from "@/stores/authStore";
+import api from "@/lib/api";
+import { getApiError } from "@/lib/utils";
 import { useTranslation } from 'react-i18next';
 import {
   Shield, MonitorSmartphone, Key, Lock, Globe, Users,
@@ -103,28 +105,30 @@ function OverviewTab() {
 //  SESSIONS TAB
 // ─────────────────────────────────────────────────────────────────
 function SessionsTab() {
-  const { accessToken: token, activeOrg } = useAuthStore();
   const [sessions, setSessions] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [revoking, setRevoking] = useState<string | null>(null);
+  const [err, setErr] = useState("");
 
+  // Through the shared API client (cookie auth + token refresh). The old raw
+  // fetch only ran when an in-memory token existed — never after a reload.
   const load = () => {
-    if (!token || !activeOrg) return;
-    fetch(`${API}/sessions`, { headers: authH(activeOrg.id), credentials: "include" })
-      .then(r => r.json()).then(r => { if (r.success) setSessions(r.data); })
+    api.get("/sessions")
+      .then(r => { setSessions(r.data.data ?? []); setErr(""); })
+      .catch(e => setErr(getApiError(e)))
       .finally(() => setLoading(false));
   };
-  useEffect(load, [token, activeOrg]);
+  useEffect(load, []);
 
   const revoke = async (id: string) => {
     setRevoking(id);
-    await fetch(`${API}/sessions/${id}`, { method: "DELETE", headers: authH(activeOrg!.id), credentials: "include" });
+    try { await api.delete(`/sessions/${id}`); } catch (e) { setErr(getApiError(e)); }
     load();
     setRevoking(null);
   };
 
   const revokeAll = async () => {
-    await fetch(`${API}/sessions/all`, { method: "DELETE", headers: authH(activeOrg!.id), credentials: "include" });
+    try { await api.delete("/sessions/all"); } catch (e) { setErr(getApiError(e)); }
     load();
   };
 
@@ -135,7 +139,8 @@ function SessionsTab() {
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <div>
           <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-primary)" }}>Active Sessions</div>
-          <div style={{ fontSize: 12, color: "var(--text-faint)", marginTop: 2 }}>{sessions.length} device(s) signed in</div>
+          <div style={{ fontSize: 12, color: "var(--text-faint)", marginTop: 2 }}>{sessions.length} of 3 devices in use — one login can be signed in on at most 3 devices at a time</div>
+          {err && <div style={{ fontSize: 12, color: "#ef4444", marginTop: 4 }}>{err}</div>}
         </div>
         {sessions.filter(s => !s.isCurrent).length > 0 && (
           <button onClick={revokeAll} style={{
@@ -184,7 +189,7 @@ function SessionsTab() {
                   color: "#ef4444",
                 }}
               >
-                {revoking === s.id ? "…" : "Revoke"}
+                {revoking === s.id ? "…" : "Sign out"}
               </button>
             )}
           </div>

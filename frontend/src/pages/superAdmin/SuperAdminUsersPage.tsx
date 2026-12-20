@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { getApiError } from "@/lib/utils";
-import { ALL_MODULES, getDefaultModules } from "@/lib/modules";
+import { ALL_MODULES, getDefaultModules, BUSINESS_TYPES } from "@/lib/modules";
 import { Search, UserCheck, UserX, Shield, Users, Package, Plus, X, Copy, CheckCircle } from "lucide-react";
 
 const S = {
@@ -21,28 +21,10 @@ const S = {
   label:       { display: "block", fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase" as const, letterSpacing: "0.05em", marginBottom: 5 },
 };
 
-const BUSINESS_TYPES = [
-  { value: "IMPORT_EXPORT", label: "Import & Export" },
-  { value: "TRADING", label: "Trading / Distribution" },
-  { value: "MANUFACTURING", label: "Manufacturing" },
-  { value: "RETAIL", label: "Retail Store" },
-  { value: "ECOMMERCE", label: "E-commerce" },
-  { value: "FOOD_BEVERAGE", label: "Food & Beverage / Restaurant" },
-  { value: "HOSPITALITY", label: "Hospitality / Hotel" },
-  { value: "IT_SOFTWARE", label: "IT / Software Product" },
-  { value: "IT_SERVICES", label: "IT Services" },
-  { value: "CONSULTING", label: "Consulting" },
-  { value: "HEALTHCARE", label: "Healthcare / Clinic" },
-  { value: "EDUCATION", label: "Education" },
-  { value: "REAL_ESTATE", label: "Real Estate" },
-  { value: "LOGISTICS", label: "Logistics" },
-  { value: "FINANCE", label: "Finance" },
-  { value: "OTHER", label: "Other" },
-];
 
 const EMPTY_CREATE_FORM = {
   name: "", email: "", password: "", isSuperAdmin: false, sendWelcomeEmail: true,
-  createOrg: false, orgName: "", businessType: "OTHER", enabledModules: [] as string[],
+  createOrg: true, orgName: "", businessType: "OTHER", enabledModules: getDefaultModules("OTHER"),
 };
 
 const ROLE_COLORS: Record<string, { bg: string; color: string }> = {
@@ -116,6 +98,7 @@ export default function SuperAdminUsersPage() {
   const submitCreateUser = async () => {
     if (!createForm.name.trim() || !createForm.email.trim()) return;
     if (createForm.createOrg && !createForm.orgName.trim()) { setCreateError("Organization name is required"); return; }
+    if (!createForm.createOrg && !createForm.isSuperAdmin) { setCreateError("A login is created together with its organisation (as that organisation's admin). Other logins are added by the organisation's admin in Admin Panel → Team & Invites."); return; }
     setCreating(true);
     setCreateError("");
     try {
@@ -381,7 +364,7 @@ export default function SuperAdminUsersPage() {
                 <div style={{ borderTop: "1px solid var(--border)", paddingTop: 14, marginBottom: 4 }}>
                   <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--text-sec)", marginBottom: 12, cursor: "pointer" }}>
                     <input type="checkbox" checked={createForm.createOrg} onChange={e => setCreateForm(f => ({ ...f, createOrg: e.target.checked }))} />
-                    Also create an organization for them (as OWNER)
+                    Create their organization (they become its admin / owner)
                   </label>
                   {createForm.createOrg && (
                     <>

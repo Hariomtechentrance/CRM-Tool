@@ -8,6 +8,7 @@ import { ok, created, serverError, badRequest } from "../utils/response";
 import { uniqueOrgSlug } from "../utils/slug";
 import { sendEmail } from "../utils/email";
 import { writeAuditLog, getIp } from "../utils/auditLog";
+import { isStrongPassword } from "./auth.controller";
 
 const updateOrgSchema = z.object({
   isActive:       z.boolean().optional(),
@@ -165,11 +166,15 @@ export async function listAllUsers(req: AuthRequest, res: Response): Promise<voi
   } catch (e) { serverError(res, e); }
 }
 
+// Always has a capital, a small letter, a number and a symbol, so it passes
+// the same rules a user's own password must meet.
 function generateTempPassword(): string {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%";
-  let pw = "";
-  for (let i = 0; i < 12; i++) pw += chars[randomInt(chars.length)];
-  return pw;
+  const sets = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnpqrstuvwxyz", "23456789", "!@#$%"];
+  const all = sets.join("");
+  const chars = sets.map((set) => set[randomInt(set.length)]);
+  while (chars.length < 12) chars.push(all[randomInt(all.length)]);
+  for (let i = chars.length - 1; i > 0; i--) { const j = randomInt(i + 1); [chars[i], chars[j]] = [chars[j], chars[i]]; }
+  return chars.join("");
 }
 
 // Regular users have no self-signup flow (see LoginPage's "Request access" —
@@ -181,9 +186,20 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
     const parsed = createUserSchema.safeParse(req.body);
     if (!parsed.success) { badRequest(res, "Invalid data", parsed.error.flatten().fieldErrors); return; }
     const { name, email, isSuperAdmin, sendWelcomeEmail, organization } = parsed.data;
+    // The platform creates only an organisation's admin (owner) login; all
+    // other logins are added by that organisation's admin. A login without an
+    // organisation is only meaningful for another platform admin.
+    if (!isSuperAdmin && !organization) {
+      badRequest(res, "Create the login together with its organisation (it becomes that organisation's admin). Other logins are added by the organisation's admin in Admin Panel → Team & Invites.");
+      return;
+    }
 
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) { badRequest(res, "A user with this email already exists"); return; }
+    if (parsed.data.password) {
+      const strength = isStrongPassword(parsed.data.password);
+      if (!strength.ok) { badRequest(res, strength.reason || "Password is too weak"); return; }
+    }
 
     const plainPassword = parsed.data.password || generateTempPassword();
     const hash = await bcrypt.hash(plainPassword, 12);

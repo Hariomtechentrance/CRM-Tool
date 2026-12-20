@@ -9,11 +9,15 @@ export interface AccessTokenPayload {
   userId: string;
   email: string;
   isSuperAdmin: boolean;
+  // Device session (UserSession.id). Absent on tokens issued before device
+  // sessions existed.
+  sid?: string;
 }
 
 export interface RefreshTokenPayload {
   userId: string;
   tokenId: string;
+  sid?: string;
 }
 
 export function signAccessToken(payload: AccessTokenPayload): string {

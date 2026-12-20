@@ -4,7 +4,8 @@ import compression from "compression";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import jwt from "jsonwebtoken";
 import hpp from "hpp";
 import cookieParser from "cookie-parser";
 import { prisma } from "./lib/prisma";
@@ -206,7 +207,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ["GET","POST","PUT","PATCH","DELETE","OPTIONS"],
-  allowedHeaders: ["Content-Type","Authorization","x-organization-id","X-Request-Timestamp"],
+  allowedHeaders: ["Content-Type","Authorization","x-organization-id","X-Request-Timestamp","X-Device-Id"],
 }));
 
 // ── Body parsing ─────────────────────────────────────────────
@@ -254,10 +255,55 @@ function makeRLStore(prefix: string) {
   });
 }
 
+// ── Who a request is, for rate-limit buckets ─────────────────
+// Requests made through the website reach this server via Render's /api
+// rewrite proxy, so req.ip is that proxy — the SAME address for every user
+// of every org. Bucketing by req.ip alone meant the whole platform shared one
+// tiny allowance: once ~20 token refreshes landed in 15 minutes, everyone's
+// next refresh got 429 and the app logged them out. Buckets are now per
+// signed-in user (from a verified token), else per submitted email/phone plus
+// the caller's own address (first X-Forwarded-For hop, which Render fills
+// with the real client IP).
+function callerIp(req: express.Request): string {
+  const first = ((req.headers["x-forwarded-for"] as string) || "").split(",")[0].trim();
+  return ipKeyGenerator(first || req.ip || "unknown");
+}
+function verifiedUserId(token: string | undefined, secret: string | undefined): string | null {
+  if (!token || !secret) return null;
+  try {
+    // Expired tokens still identify who is asking (the signature is checked);
+    // whether they may do anything is decided later by the route itself.
+    const p = jwt.verify(token, secret, { algorithms: ["HS256"], ignoreExpiration: true }) as { userId?: string };
+    return typeof p.userId === "string" ? p.userId : null;
+  } catch { return null; }
+}
+function requestUserId(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  const bearer = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+  const cookies = (req as any).cookies ?? {};
+  return verifiedUserId(bearer || cookies.bos_access, process.env.JWT_ACCESS_SECRET)
+    ?? verifiedUserId(cookies.bos_refresh ?? req.body?.refreshToken, process.env.JWT_REFRESH_SECRET)
+    ?? verifiedUserId(req.body?.tempToken, process.env.JWT_ACCESS_SECRET);
+}
+function userOrIpKey(req: express.Request): string {
+  const uid = requestUserId(req);
+  return uid ? `u:${uid}` : `ip:${callerIp(req)}`;
+}
+// Credential endpoints: the account being tried + where from, so one office
+// (many staff, one IP) doesn't share a budget, and nobody can lock a user out
+// from elsewhere by burning their attempts.
+function credentialKey(req: express.Request): string {
+  const uid = requestUserId(req);
+  const ident = String(req.body?.email ?? req.body?.phone ?? "").trim().toLowerCase().slice(0, 120);
+  const who = uid ? `u:${uid}` : ident ? `id:${ident}` : "anon";
+  return `${who}|${callerIp(req)}`;
+}
+
 // Strict limit for auth — prevents brute force
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
+  keyGenerator: credentialKey,
   store: makeRLStore("rl_auth:"),
   passOnStoreError: true,
   message: { success: false, message: "Too many requests. Please try again in 15 minutes." },
@@ -269,6 +315,7 @@ const authLimiter = rateLimit({
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 300,
+  keyGenerator: userOrIpKey,
   store: makeRLStore("rl_api:"),
   passOnStoreError: true,
   message: { success: false, message: "Rate limit exceeded. Please slow down." },
@@ -306,6 +353,7 @@ const whatsappWebhookLimiter = rateLimit({
 const heavyLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 15,
+  keyGenerator: userOrIpKey,
   store: makeRLStore("rl_heavy:"),
   passOnStoreError: true,
   message: { success: false, message: "Too many export/report requests. Wait 1 minute." },
@@ -317,6 +365,7 @@ const heavyLimiter = rateLimit({
 const strictLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5,
+  keyGenerator: credentialKey,
   store: makeRLStore("rl_strict:"),
   passOnStoreError: true,
   message: { success: false, message: "Too many attempts. Please wait 15 minutes." },
@@ -333,6 +382,7 @@ const strictLimiter = rateLimit({
 const authLimiterLocal = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 40,
+  keyGenerator: credentialKey,
   message: { success: false, message: "Too many requests. Please try again later." },
   standardHeaders: true,
   legacyHeaders: false,
@@ -340,7 +390,29 @@ const authLimiterLocal = rateLimit({
 const strictLimiterLocal = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
+  keyGenerator: credentialKey,
   message: { success: false, message: "Too many attempts. Please wait 15 minutes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Token refresh: needs a valid signed refresh token anyway, so this only caps
+// runaway clients — per user, generous enough for several tabs and devices.
+// (It used to share the 20-per-15-min LOGIN budget, platform-wide.)
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 150,
+  keyGenerator: userOrIpKey,
+  message: { success: false, message: "Too many requests. Please try again in a few minutes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+// Backstop across all accounts tried from one address (credential stuffing).
+const loginSourceLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 200,
+  keyGenerator: (req) => `ip:${callerIp(req)}`,
+  message: { success: false, message: "Too many login attempts from this network. Please try again later." },
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -348,11 +420,11 @@ const strictLimiterLocal = rateLimit({
 // ── Replay-attack guard ───────────────────────────────────────
 // Requires X-Request-Timestamp (Unix ms) within ±5 min of server time
 // on all high-value mutating auth endpoints.
-app.use("/api/auth/login",          replayGuard, authLimiterLocal,   authLimiter);
+app.use("/api/auth/login",          replayGuard, loginSourceLimiter, authLimiterLocal,   authLimiter);
 app.use("/api/auth/register",       replayGuard, authLimiterLocal,   authLimiter);
 app.use("/api/auth/forgot-password",replayGuard, strictLimiterLocal, strictLimiter);
 app.use("/api/auth/reset-password", replayGuard, strictLimiterLocal, strictLimiter);
-app.use("/api/auth/refresh",        replayGuard, authLimiterLocal,   authLimiter);
+app.use("/api/auth/refresh",        replayGuard, refreshLimiter);
 app.use("/api/auth/google-login",   authLimiterLocal,   authLimiter);
 app.use("/api/auth/verify-phone-2fa", strictLimiterLocal, strictLimiter);
 app.use("/api/auth/verify-2fa-login", strictLimiterLocal, strictLimiter);

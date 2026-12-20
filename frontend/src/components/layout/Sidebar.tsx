@@ -1,6 +1,6 @@
 import { NavLink, useLocation } from "react-router-dom";
 import {
-  LayoutDashboard, Settings, ChevronDown, Building2,
+  LayoutDashboard, Settings, ChevronDown,
   Users, Package, ShoppingCart, Truck, Receipt,
   ShoppingBag, Warehouse, UserCheck, Kanban,
   Megaphone, Headphones, Globe, BarChart3, Container, Shirt,
@@ -125,10 +125,7 @@ function FlyoutLinkRow({ href, label, Icon, onClick, end }: FlyoutLink & { onCli
 /* ── Org switcher — rail avatar + flyout ─────────────────────────── */
 function OrgSwitcherRail({ open, onToggle, onClose }: { open: boolean; onToggle: () => void; onClose: () => void }) {
   const { organizations, activeOrg, setActiveOrg } = useAuthStore();
-  const isOrgAdmin = activeOrg?.role === "OWNER" || activeOrg?.role === "ADMIN";
-  // White Band Associates is a single fixed org — no spinning up more from here
-  const canAddOrg = isOrgAdmin && !isWBAOrg(activeOrg);
-  const { t } = useTranslation();
+  // No "add organisation" here: organisations are created in the super-admin panel only.
   if (!activeOrg) return null;
 
   return (
@@ -160,19 +157,6 @@ function OrgSwitcherRail({ open, onToggle, onClose }: { open: boolean; onToggle:
               {activeOrg.id === org.id && <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: "var(--sb-accent)" }} />}
             </button>
           ))}
-          {canAddOrg && (
-            <div style={{ borderTop: "1px solid var(--sb-border)" }} className="mt-1 pt-1">
-              <NavLink
-                to="/create-org"
-                onClick={onClose}
-                className="w-full flex items-center gap-3 px-3 py-2 transition-colors"
-                style={{ color: "var(--sb-accent)" }}
-              >
-                <Building2 className="w-3.5 h-3.5" />
-                <span className="text-xs font-medium">{t("nav_add_org")}</span>
-              </NavLink>
-            </div>
-          )}
         </Flyout>
       )}
     </>

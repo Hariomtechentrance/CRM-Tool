@@ -6,6 +6,21 @@ import { MemberRole } from "@prisma/client";
 
 const ADMIN_ROLES: MemberRole[] = [MemberRole.OWNER, MemberRole.ADMIN];
 
+// Only modules the platform enabled for an organisation can be handed to its
+// members (direct grant, invite, approved request). A Cars sub-section
+// ("CARS.BUYER") counts when "CARS" is enabled. Returns the keys that aren't.
+export async function modulesNotEnabled(organizationId: string, moduleKeys: unknown[]): Promise<string[]> {
+  const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { enabledModules: true } });
+  const enabled = org?.enabledModules ?? [];
+  return moduleKeys
+    .filter((m) => typeof m !== "string" || !(enabled.includes(m) || enabled.includes(m.split(".")[0])))
+    .map(String);
+}
+
+export function notEnabledMessage(keys: string[]): string {
+  return `Not enabled for this organisation: ${keys.join(", ")}. Request it in Admin Panel → Org Modules; the BusinessOS team turns it on.`;
+}
+
 // ── Get current user's module access in this org ─────────────
 export async function getMyModuleAccess(req: OrgRequest, res: Response): Promise<void> {
   try {
@@ -79,6 +94,10 @@ export async function resolveAccessRequest(req: OrgRequest, res: Response): Prom
     const request = await prisma.accessRequest.findUnique({ where: { id } });
     if (!request || request.organizationId !== req.organizationId!) { notFound(res, "Request not found"); return; }
     if (request.status !== "PENDING") { badRequest(res, "Request already resolved"); return; }
+    if (action === "APPROVE") {
+      const notEnabled = await modulesNotEnabled(request.organizationId, [request.moduleKey]);
+      if (notEnabled.length) { badRequest(res, notEnabledMessage(notEnabled)); return; }
+    }
 
     await prisma.accessRequest.update({
       where: { id },
@@ -133,6 +152,9 @@ export async function grantModuleAccess(req: OrgRequest, res: Response): Promise
       where: { userId_organizationId: { userId, organizationId: orgId } },
     });
     if (!member) { notFound(res, "User not in organization"); return; }
+
+    const notEnabled = await modulesNotEnabled(orgId, moduleKeys);
+    if (notEnabled.length) { badRequest(res, notEnabledMessage(notEnabled)); return; }
 
     for (const moduleKey of moduleKeys) {
       await prisma.userModuleAccess.upsert({

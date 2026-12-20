@@ -418,3 +418,24 @@ export function expandCarsModule(modules: ModuleDefinition[]): ModuleDefinition[
     }));
   });
 }
+
+// Business types offered when the super admin creates an organisation (must
+// match the BusinessType enum in backend/prisma/schema.prisma).
+export const BUSINESS_TYPES = [
+  { value: "IMPORT_EXPORT", label: "Import & Export" },
+  { value: "TRADING", label: "Trading / Distribution" },
+  { value: "MANUFACTURING", label: "Manufacturing" },
+  { value: "RETAIL", label: "Retail Store" },
+  { value: "ECOMMERCE", label: "E-commerce" },
+  { value: "FOOD_BEVERAGE", label: "Food & Beverage / Restaurant" },
+  { value: "HOSPITALITY", label: "Hospitality / Hotel" },
+  { value: "IT_SOFTWARE", label: "IT / Software Product" },
+  { value: "IT_SERVICES", label: "IT Services" },
+  { value: "CONSULTING", label: "Consulting" },
+  { value: "HEALTHCARE", label: "Healthcare / Clinic" },
+  { value: "EDUCATION", label: "Education" },
+  { value: "REAL_ESTATE", label: "Real Estate" },
+  { value: "LOGISTICS", label: "Logistics" },
+  { value: "FINANCE", label: "Finance" },
+  { value: "OTHER", label: "Other" },
+];

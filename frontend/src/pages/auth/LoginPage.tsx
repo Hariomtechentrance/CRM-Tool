@@ -42,7 +42,11 @@ export default function LoginPage() {
   const [phoneHint, setPhoneHint] = useState("");     // masked hint for display
   const [otp,       setOtp]       = useState("");
   const [showPw,    setShowPw]    = useState(false);
-  const [apiError,  setApiError]  = useState("");
+  // Starts with the reason the app sent this browser back here, if any (set
+  // by lib/api.ts when the server ended the session — signed out from another
+  // device, by an admin, or the 3-device limit).
+  const [apiError,  setApiError]  = useState(() => sessionStorage.getItem("bos-logout-reason") ?? "");
+  useEffect(() => { sessionStorage.removeItem("bos-logout-reason"); }, []);
   const [loading,   setLoading]   = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
   const [otpEmail,    setOtpEmail]    = useState(""); // email the login-OTP was sent to
@@ -296,7 +300,7 @@ export default function LoginPage() {
 
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -339,7 +343,7 @@ export default function LoginPage() {
           </div>
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -384,7 +388,7 @@ export default function LoginPage() {
           </div>
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -434,7 +438,7 @@ export default function LoginPage() {
           </div>
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -480,7 +484,7 @@ export default function LoginPage() {
           </div>
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -533,7 +537,7 @@ export default function LoginPage() {
 
           <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "28px 28px 24px" }}>
             {apiError && (
-              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171" }}>
+              <div style={{ marginBottom: 16, padding: "10px 14px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.22)", borderRadius: 8, fontSize: 13, color: "#f87171", whiteSpace: "pre-line", lineHeight: 1.5 }}>
                 {apiError}
               </div>
             )}
@@ -591,9 +595,9 @@ export default function LoginPage() {
 
         <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, padding: "32px 36px", boxShadow: "0 24px 80px rgba(0,0,0,0.5)" }}>
           {apiError && (
-            <div style={{ marginBottom: 20, padding: "12px 16px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 10, fontSize: 13, color: "#F87171", display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#EF4444", flexShrink: 0 }} />
-              {apiError}
+            <div style={{ marginBottom: 20, padding: "12px 16px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 10, fontSize: 13, color: "#F87171", display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "#EF4444", flexShrink: 0, marginTop: 7 }} />
+              <span style={{ whiteSpace: "pre-line", lineHeight: 1.5 }}>{apiError}</span>
             </div>
           )}
 

@@ -3,11 +3,14 @@ import { verifyAccessToken } from "../lib/jwt";
 import { unauthorized } from "../utils/response";
 import { prisma } from "../lib/prisma";
 import { apiCache } from "../lib/cache";
+import { isSessionActive } from "../lib/deviceSessions";
 
 export interface AuthRequest extends Request {
   userId?: string;
   userEmail?: string;
   isSuperAdmin?: boolean;
+  // The device session this request's access token belongs to (if any).
+  sessionId?: string;
 }
 
 // Short-lived cache of per-user security state so we don't hit the DB on every
@@ -82,6 +85,14 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
       unauthorized(res, "Session expired. Please log in again.");
       return;
     }
+    // This device was signed out (by the user from another device, by an
+    // admin, or by logging out) — stop honouring its access token now rather
+    // than when it expires.
+    if (payload.sid && !(await isSessionActive(payload.sid))) {
+      unauthorized(res, "This device was signed out. Please log in again.");
+      return;
+    }
+    req.sessionId = payload.sid;
     req.userId = payload.userId;
     req.userEmail = payload.email;
     // Trust the DB, not the (possibly stale) token claim, for privilege level.
@@ -93,6 +104,7 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
     req.userId = payload.userId;
     req.userEmail = payload.email;
     req.isSuperAdmin = payload.isSuperAdmin;
+    req.sessionId = payload.sid;
     next();
   }
 }

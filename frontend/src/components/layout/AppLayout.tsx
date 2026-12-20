@@ -42,7 +42,7 @@ export default function AppLayout() {
   // Super admins have no org membership by design — send them to their own
   // portal instead of bouncing them into the org-onboarding wizard.
   if (organizations.length === 0 && user?.isSuperAdmin) return <Navigate to="/super-admin/dashboard" replace />;
-  if (organizations.length === 0) return <Navigate to="/create-org" replace />;
+  if (organizations.length === 0) return <Navigate to="/no-organization" replace />;
 
   return (
     <div className="flex h-screen overflow-hidden" style={{ background: "var(--bg-main)" }}>

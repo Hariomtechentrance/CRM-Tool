@@ -43,8 +43,8 @@ const MODULES = [
   { Icon: Car,            name: "Car Resale",             tag: "Industry",           color: "#38bdf8", desc: "Buyer leads, sold-vehicle records and insurance renewal tracking for used-car resale.", features: ["Buyer & seller lead pipeline", "Vehicle inventory & sales", "Insurance renewal tracking", "Warranty tracking", "Monthly sales reports"] },
 ];
 
-// Pulled from the same business-type list a new org picks from at signup
-// (CreateOrgPage.tsx) — so this reflects what the platform actually supports,
+// Pulled from the same business-type list new organisations are created with
+// (BUSINESS_TYPES in lib/modules.ts) — so this reflects what the platform actually supports,
 // not a marketing list invented separately from the product.
 const INDUSTRIES = [
   { Icon: Globe,          name: "Import & Export" },

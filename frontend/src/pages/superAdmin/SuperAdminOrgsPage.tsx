@@ -2,9 +2,11 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import {
   Search, Eye, X, CheckCircle, XCircle, Package,
-  ChevronDown, ChevronUp, Save, ToggleLeft, ToggleRight, Users,
+  ChevronDown, ChevronUp, Save, ToggleLeft, ToggleRight, Users, MonitorSmartphone, Plus,
 } from "lucide-react";
 import { ALL_MODULES } from "@/lib/modules";
+import OrgLoginsModal from "./OrgLoginsModal";
+import CreateOrgModal from "./CreateOrgModal";
 
 const S = {
   page:        { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -81,6 +83,8 @@ export default function SuperAdminOrgsPage() {
   const [membersOpen,   setMembersOpen]   = useState(true);
   const [orgMembers,    setOrgMembers]    = useState<OrgMember[]>([]);
   const [membersLoading, setMembersLoading] = useState(false);
+  const [loginsOrg,     setLoginsOrg]     = useState<{ id: string; name: string } | null>(null);
+  const [showCreate,    setShowCreate]    = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -154,8 +158,15 @@ export default function SuperAdminOrgsPage() {
 
   return (
     <div style={S.page}>
-      <h1 style={S.title}>Organizations</h1>
-      <p style={S.subtitle}>Manage all organizations, their modules and team members ({total} total)</p>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 240 }}>
+          <h1 style={S.title}>Organizations</h1>
+          <p style={S.subtitle}>Manage all organizations, their modules and team members ({total} total). New organizations are created only here.</p>
+        </div>
+        <button onClick={() => setShowCreate(true)} style={{ ...S.btn, display: "flex", alignItems: "center", gap: 6 }}>
+          <Plus size={14} /> Create organization
+        </button>
+      </div>
 
       <div style={S.card}>
         {/* Toolbar */}
@@ -266,6 +277,9 @@ export default function SuperAdminOrgsPage() {
                         <button onClick={() => openEdit(o)} style={{ background: "#6366f120", color: "#818cf8", border: "none", borderRadius: 6, padding: "5px 10px", cursor: "pointer", fontSize: 11, fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
                           <Eye size={11} /> Manage
                         </button>
+                        <button onClick={() => setLoginsOrg({ id: o.id, name: o.name })} title="Who is signed in, on which devices, from where" style={{ background: "#0ea5e920", color: "#38bdf8", border: "none", borderRadius: 6, padding: "5px 10px", cursor: "pointer", fontSize: 11, fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
+                          <MonitorSmartphone size={11} /> Logins
+                        </button>
                         <button onClick={() => quickToggle(o.id, !o.isActive)} style={{ background: o.isActive ? "#ef444418" : "#10b98118", color: o.isActive ? "#ef4444" : "#10b981", border: "none", borderRadius: 6, padding: "5px 10px", cursor: "pointer", fontSize: 11, fontWeight: 600, display: "flex", alignItems: "center", gap: 4 }}>
                           {o.isActive ? <><XCircle size={11} /> Restrict</> : <><CheckCircle size={11} /> Enable</>}
                         </button>
@@ -323,6 +337,12 @@ export default function SuperAdminOrgsPage() {
                     </span>
                   </div>
                   {membersOpen ? <ChevronUp size={14} color="var(--text-ghost)" /> : <ChevronDown size={14} color="var(--text-ghost)" />}
+                </button>
+                <button
+                  onClick={() => setLoginsOrg({ id: selected.id, name: selected.name })}
+                  style={{ display: "flex", alignItems: "center", gap: 6, background: "#0ea5e914", color: "#38bdf8", border: "1px solid #0ea5e930", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 12, fontWeight: 600, marginBottom: 10, fontFamily: "inherit" }}
+                >
+                  <MonitorSmartphone size={13} /> Logins &amp; Devices: who is signed in, where, login history, reset password
                 </button>
 
                 {membersOpen && (
@@ -494,6 +514,9 @@ export default function SuperAdminOrgsPage() {
           </div>
         </div>
       )}
+
+      {loginsOrg && <OrgLoginsModal org={loginsOrg} onClose={() => setLoginsOrg(null)} />}
+      {showCreate && <CreateOrgModal onClose={() => setShowCreate(false)} onCreated={load} />}
     </div>
   );
 }

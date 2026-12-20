@@ -57,10 +57,11 @@ async function verifyMembers(orgId: string, members: unknown): Promise<{ rows: {
 //   OWNER      — the org owner: full control, including staffing a
 //                project's team (adding employees to the org itself is a
 //                separate, HR-module permission, not this one).
-//   PM         — orgRole "PROJECT_MANAGER": creates/edits projects, sets
-//                status & deadlines, and staffs the team too.
-//   LEADERSHIP — orgRole "MANAGEMENT" or "MANAGER": read-only visibility
-//                into every project and every deadline, no write actions.
+//   PM         — orgRole "PROJECT_MANAGER", or the org's platform ADMIN
+//                (at WBA: Swarada, decided 2026-12-20): creates/edits
+//                projects, sets status & deadlines, and staffs the team too.
+//   LEADERSHIP — orgRole "MANAGEMENT" or "MANAGER" (and not an ADMIN):
+//                read-only visibility into every project and deadline.
 //   STAFF      — everyone else: sees only projects they're assigned to.
 // Orgs that haven't adopted the orgRole convention fall back to the
 // generic platform role so the module still works out of the box.
@@ -68,6 +69,9 @@ type WBALevel = "OWNER" | "PM" | "LEADERSHIP" | "STAFF";
 
 async function getAccessLevel(req: OrgRequest): Promise<WBALevel> {
   if (req.memberRole === MemberRole.OWNER) return "OWNER";
+  // Admins (Settings → Team role "Admin") edit projects like the Project
+  // Manager. Managers in the MANAGEMENT tier stay view-only.
+  if (req.memberRole === MemberRole.ADMIN) return "PM";
 
   // Prefer the ACTIVE record — a login can be linked to an old terminated
   // Employee row as well as its current one.
@@ -79,10 +83,7 @@ async function getAccessLevel(req: OrgRequest): Promise<WBALevel> {
   if (employee?.orgRole === "MANAGEMENT" || employee?.orgRole === "MANAGER") return "LEADERSHIP";
 
   // Fallback for orgs not using the orgRole convention on their Employee records.
-  if (!employee?.orgRole) {
-    if (req.memberRole === MemberRole.ADMIN) return "LEADERSHIP";
-    if (req.memberRole === MemberRole.MANAGER) return "PM";
-  }
+  if (!employee?.orgRole && req.memberRole === MemberRole.MANAGER) return "PM";
   return "STAFF";
 }
 
@@ -251,7 +252,7 @@ export async function createProject(req: OrgRequest, res: Response): Promise<voi
 export async function updateProject(req: OrgRequest, res: Response): Promise<void> {
   try {
     const level = await getAccessLevel(req);
-    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the Project Manager or the org owner can update a project."); return; }
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner, an admin or the Project Manager can update a project."); return; }
 
     const orgId = req.organizationId!;
     const id = req.params.id as string;
@@ -306,7 +307,7 @@ export async function updateProject(req: OrgRequest, res: Response): Promise<voi
 export async function addMember(req: OrgRequest, res: Response): Promise<void> {
   try {
     const level = await getAccessLevel(req);
-    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner or the Project Manager can assign employees to a project."); return; }
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner, an admin or the Project Manager can assign employees to a project."); return; }
 
     const orgId = req.organizationId!;
     const id = req.params.id as string;
@@ -336,7 +337,7 @@ export async function addMember(req: OrgRequest, res: Response): Promise<void> {
 export async function removeMember(req: OrgRequest, res: Response): Promise<void> {
   try {
     const level = await getAccessLevel(req);
-    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner or the Project Manager can update a project's team."); return; }
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner, an admin or the Project Manager can update a project's team."); return; }
 
     const orgId = req.organizationId!;
     const id = req.params.id as string;
@@ -378,7 +379,7 @@ export async function listOpportunities(req: OrgRequest, res: Response): Promise
 export async function convertOpportunity(req: OrgRequest, res: Response): Promise<void> {
   try {
     const level = await getAccessLevel(req);
-    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the Project Manager or the org owner can start a project from a quotation."); return; }
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner, an admin or the Project Manager can start a project from a quotation."); return; }
 
     const orgId = req.organizationId!;
     const quotationId = req.params.quotationId as string;
@@ -437,7 +438,7 @@ export async function convertOpportunity(req: OrgRequest, res: Response): Promis
 export async function deleteProject(req: OrgRequest, res: Response): Promise<void> {
   try {
     const level = await getAccessLevel(req);
-    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the Project Manager or the org owner can delete a project."); return; }
+    if (!CAN_WRITE.includes(level)) { forbidden(res, "Only the org owner, an admin or the Project Manager can delete a project."); return; }
     const orgId = req.organizationId!;
     const id = req.params.id as string;
     const project = await prisma.wBAProject.findFirst({ where: { id, organizationId: orgId }, select: { id: true, projectName: true } });

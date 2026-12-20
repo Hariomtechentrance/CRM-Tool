@@ -32,11 +32,16 @@ import {
   conflict,
   serverError,
   notFound,
+  forbidden,
 } from "../utils/response";
 import { sendEmail, verifyEmailTemplate, resetPasswordTemplate, loginOtpTemplate, esc } from "../utils/email";
 import { writeAuditLog, getIp } from "../utils/auditLog";
+import { recordLoginEvent, LoginMethod } from "../lib/loginEvents";
 import { AuthRequest, invalidateUserSecState } from "../middleware/auth";
-import { cacheService } from "../lib/cache";
+import {
+  startSession, adoptLegacySession, endSession, endAllSessions, isSessionActive, touchSession,
+  DeviceLimitError, sendDeviceLimit, parseUA, clientIp,
+} from "../lib/deviceSessions";
 
 const MAX_FAIL  = 5;
 const PASS_MIN_LENGTH = 8;
@@ -59,22 +64,6 @@ export function isStrongPassword(password: string): { ok: boolean; reason?: stri
   if (!/[0-9]/.test(password)) return { ok: false, reason: "Password must contain at least one number" };
   if (!/[^A-Za-z0-9]/.test(password)) return { ok: false, reason: "Password must contain at least one special character" };
   return { ok: true };
-}
-
-// ── Parse user agent into readable parts ─────────────────────
-function parseUA(ua: string = ""): { browser: string; os: string } {
-  const browser =
-    ua.includes("Chrome") ? "Chrome" :
-    ua.includes("Firefox") ? "Firefox" :
-    ua.includes("Safari") ? "Safari" :
-    ua.includes("Edge") ? "Edge" : "Unknown";
-  const os =
-    ua.includes("Windows") ? "Windows" :
-    ua.includes("Mac") ? "macOS" :
-    ua.includes("Linux") ? "Linux" :
-    ua.includes("Android") ? "Android" :
-    ua.includes("iPhone") || ua.includes("iPad") ? "iOS" : "Unknown";
-  return { browser, os };
 }
 
 // ── Suspicious login alert email ──────────────────────────────
@@ -101,7 +90,16 @@ async function sendLoginAlert(user: { name: string; email: string }, ip: string,
   } catch { /* non-blocking */ }
 }
 
+// Self sign-up is switched off: a new organisation and its admin login are
+// created by the platform team (super-admin panel), and every other login by
+// that organisation's own admin (Admin Panel → Team & Invites). Set ALLOW_SELF_SIGNUP=true to
+// turn the old open sign-up back on.
+const SELF_SIGNUP = process.env.ALLOW_SELF_SIGNUP === "true";
+export const NO_SELF_SIGNUP_MESSAGE =
+  "Accounts can't be created here. Your organisation's admin adds your login (Admin Panel → Team & Invites); new organisations are set up by the BusinessOS team.";
+
 export async function register(req: Request, res: Response): Promise<void> {
+  if (!SELF_SIGNUP) { forbidden(res, NO_SELF_SIGNUP_MESSAGE); return; }
   try {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -194,6 +192,7 @@ export async function login(req: Request, res: Response): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const user: any = await withRetry<any>(() => (prisma as any).user.findUnique({ where: { email } }));
     if (!user || !user.isActive) {
+      if (user) recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: "Account is disabled" });
       unauthorized(res, "Invalid email or password");
       return;
     }
@@ -201,6 +200,7 @@ export async function login(req: Request, res: Response): Promise<void> {
     // ── DB-persisted lockout ─────────────────────────────────
     if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
       const mins = Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000);
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: `Account locked (${mins} min left)` });
       unauthorized(res, `Account locked. Try again in ${mins} minute${mins !== 1 ? "s" : ""}.`);
       return;
     }
@@ -219,6 +219,7 @@ export async function login(req: Request, res: Response): Promise<void> {
           : { loginAttempts: attempts },
       });
       writeAuditLog({ userEmail: user.email, userName: user.name, action: "LOGIN_FAILED", resource: "User", resourceId: user.id, description: locking ? `Account locked ${Math.round(lockMs / 60000)}m after ${attempts} failed attempts` : "Invalid password", ipAddress: getIp(req as any) });
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: locking ? `Wrong password — account locked for ${Math.round(lockMs / 60000)} min` : "Wrong password" });
       unauthorized(res, locking
         ? `Too many failed attempts. Account locked for ${Math.round(lockMs / 60000)} minute${lockMs > 60000 ? "s" : ""}.`
         : "Invalid email or password."
@@ -253,7 +254,7 @@ export async function login(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    await finalizeLogin(req, res, user);
+    await finalizeLogin(req, res, user, "password");
   } catch (err) { serverError(res, err); }
 }
 
@@ -276,7 +277,7 @@ export async function verify2FALogin(req: Request, res: Response): Promise<void>
     if (!user || !user.isActive) { unauthorized(res, "Account not found or disabled"); return; }
     if (!user.twoFactorEnabled || !user.twoFactorSecret) {
       // 2FA was turned off between the two calls — nothing to verify, just log in.
-      await finalizeLogin(req, res, user);
+      await finalizeLogin(req, res, user, "2fa");
       return;
     }
 
@@ -288,102 +289,61 @@ export async function verify2FALogin(req: Request, res: Response): Promise<void>
     });
     if (!valid) {
       writeAuditLog({ userId: user.id, userEmail: user.email, action: "LOGIN_2FA_FAILED", resource: "User", resourceId: user.id, description: "Invalid TOTP code", ipAddress: getIp(req as any) });
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "2fa", detail: "Wrong two-step (authenticator) code" });
       unauthorized(res, "Invalid authentication code.");
       return;
     }
 
-    await finalizeLogin(req, res, user);
+    await finalizeLogin(req, res, user, "2fa");
   } catch (err) { serverError(res, err); }
 }
 
 // ── Shared: issue tokens + session + login response ──────────
-async function finalizeLogin(req: Request, res: Response, user: any): Promise<void> {
-  const accessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin });
-  const tokenId = uuidv4();
-  const refreshToken = signRefreshToken({ userId: user.id, tokenId });
+// Every way of signing in (password, 2FA, OTP, Google, phone) ends here, so
+// the device limit can't be side-stepped by picking another login method.
+async function finalizeLogin(req: Request, res: Response, user: any, method: LoginMethod): Promise<void> {
+  let session: Awaited<ReturnType<typeof startSession>>;
+  try {
+    session = await startSession(req, res, user);
+  } catch (e) {
+    if (e instanceof DeviceLimitError) {
+      writeAuditLog({ userId: user.id, userEmail: user.email, userName: user.name, action: "LOGIN_DEVICE_LIMIT", resource: "User", resourceId: user.id, description: `Login refused — already signed in on ${e.devices.length} devices`, ipAddress: clientIp(req) });
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "DEVICE_LIMIT", method, detail: `Refused — already signed in on ${e.devices.length} devices` });
+      sendDeviceLimit(res, e.devices);
+      return;
+    }
+    throw e;
+  }
 
-  // These two don't depend on each other — both are needed before the client
-  // can be trusted with a session, but there's no reason to pay for them one
-  // after another. On a Neon free-tier compute that just woke from idle
-  // suspend, a single round trip can itself take real time; five of them
-  // run sequentially (as this used to be, including the three session-
-  // tracking writes below) multiplies that wait by five.
-  const [memberships] = await Promise.all([
-    prisma.organizationMember.findMany({
-      where: { userId: user.id, isActive: true },
-      include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
-    }),
-    prisma.refreshToken.create({
-      data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, expiresAt: getRefreshExpiryDate() },
-    }),
-  ]);
-
-  // httpOnly cookies for the browser SPA; tokens also in the body for header clients.
-  setAuthCookies(res, accessToken, refreshToken);
+  const memberships = await prisma.organizationMember.findMany({
+    where: { userId: user.id, isActive: true },
+    include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
+  });
 
   ok(res, {
-    accessToken, refreshToken,
+    accessToken: session.accessToken, refreshToken: session.refreshToken,
     user: { id: user.id, name: user.name, email: user.email, avatar: user.avatar, isSuperAdmin: user.isSuperAdmin },
     organizations: memberships.map((m: any) => ({ ...m.organization, role: m.role })),
   });
 
-  // ── Session tracking, login-alert email, audit log ──────────────────────
-  // None of this needs to happen before the client gets its token — it's
-  // bookkeeping (recent-sessions list, new-device email, audit trail), not
-  // anything the response depends on. The email/audit calls already ran
-  // this way (fired, not awaited); the three session DB writes were the only
-  // part still blocking the response on three more sequential round trips.
-  (async () => {
-    try {
-      const ip = ((req.headers["x-forwarded-for"] as string) || "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
-      const ua = req.headers["user-agent"] || "";
-      const { browser, os } = parseUA(ua);
-
-      const existingSession = await (prisma as any).userSession.findFirst({ where: { userId: user.id, ipAddress: ip } });
-      await (prisma as any).userSession.updateMany({ where: { userId: user.id, isCurrent: true }, data: { isCurrent: false } });
-      await (prisma as any).userSession.create({
-        data: { userId: user.id, tokenId, device: os, browser, os, ipAddress: ip, isCurrent: true, lastActiveAt: new Date() },
-      });
-
-      sendLoginAlert(user, ip, ua, !existingSession);
-      writeAuditLog({ userId: user.id, userEmail: user.email, userName: user.name, action: "LOGIN_SUCCESS", resource: "User", resourceId: user.id, description: `Login from ${browser} on ${os}${existingSession ? "" : " (new device/IP)"}`, ipAddress: ip, userAgent: ua });
-    } catch (e) {
-      console.error("[login] post-login session tracking failed:", e);
-    }
-  })();
+  // Login-alert email + audit trail — bookkeeping, not needed for the response.
+  const ip = clientIp(req);
+  const ua = (req.headers["user-agent"] as string) || "";
+  const { browser, os } = parseUA(ua);
+  sendLoginAlert(user, ip, ua, session.isNewDevice);
+  recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN", method, sessionId: session.sessionId, detail: session.isNewDevice ? "New device or network" : undefined });
+  writeAuditLog({ userId: user.id, userEmail: user.email, userName: user.name, action: "LOGIN_SUCCESS", resource: "User", resourceId: user.id, description: `Login from ${browser} on ${os}${session.isNewDevice ? " (new device/IP)" : ""}`, ipAddress: ip, userAgent: ua });
 }
 
-interface RefreshPair { accessToken: string; refreshToken: string }
+// A rotated-away refresh token may still be presented ONCE more within this
+// window — the browser never received the response that replaced it (network
+// drop, server restart mid-request, two tabs refreshing together). Older
+// tokens, or the same one after the device has already moved on, end the
+// session for that one device.
+const ROTATION_GRACE_MS = 24 * 60 * 60 * 1000;
 
-function rotationCacheKey(tokenHash: string): string {
-  return `refresh-rotated:${tokenHash}`;
-}
-
-// Two requests presenting the SAME already-rotated-away token land here from
-// two different places (the token was never found at all, or was found but
-// lost the race on the delete below) — a flaky mobile connection retrying a
-// request that actually succeeded, or a backgrounded tab's reload racing its
-// own in-flight refresh, can genuinely present the identical old token twice
-// within a very short window. Poll briefly for the winning request's grace
-// record rather than checking once — cacheService writes land asynchronously
-// (Redis round trip) and the loser can reach this point before that write
-// completes. If nothing shows up, this really is stale or never-legitimate:
-// treat it as theft and nuke the whole session family.
-async function replayRotationOrRevoke(req: Request, res: Response, payload: { userId: string }, tokenHash: string): Promise<void> {
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const replay = await cacheService.get<RefreshPair>(rotationCacheKey(tokenHash));
-    if (replay) {
-      setAuthCookies(res, replay.accessToken, replay.refreshToken);
-      ok(res, replay);
-      return;
-    }
-    if (attempt < 5) await new Promise((r) => setTimeout(r, 150));
-  }
-  await prisma.refreshToken.deleteMany({ where: { userId: payload.userId } });
-  await (prisma as any).userSession.updateMany({ where: { userId: payload.userId }, data: { isActive: false } });
-  invalidateUserSecState(payload.userId);
-  writeAuditLog({ userId: payload.userId, action: "REFRESH_TOKEN_REUSE", resource: "RefreshToken", description: "Rotated-away refresh token replayed — all sessions revoked", ipAddress: getIp(req as any) });
-  unauthorized(res, "Session security check failed. Please log in again.");
+function refreshFail(res: Response, message = "Your session has ended. Please log in again."): void {
+  unauthorized(res, message);
 }
 
 export async function refreshToken(req: Request, res: Response): Promise<void> {
@@ -392,65 +352,104 @@ export async function refreshToken(req: Request, res: Response): Promise<void> {
     // request body (header/API clients + the one-time localStorage migration).
     const cookieToken = (req as any).cookies?.[REFRESH_COOKIE] as string | undefined;
     const token = cookieToken || (refreshTokenSchema.safeParse(req.body).success ? req.body.refreshToken : undefined);
-    if (!token) { badRequest(res, "Refresh token required"); return; }
+    if (!token) { refreshFail(res, "Please log in again."); return; }
 
-    let payload;
+    let payload: { userId: string; tokenId: string; sid?: string };
     try {
       payload = verifyRefreshToken(token);
     } catch {
-      unauthorized(res, "Invalid or expired refresh token");
+      refreshFail(res, "Invalid or expired refresh token");
       return;
     }
 
-    const tokenHash = hashToken(token);
-    const stored = await prisma.refreshToken.findUnique({ where: { token: tokenHash } });
+    const now = new Date();
+    const stored = await prisma.refreshToken.findUnique({ where: { token: hashToken(token) } });
     if (!stored) {
-      // Signature's valid but it's not in the store — already rotated away.
-      await replayRotationOrRevoke(req, res, payload, tokenHash);
+      // Rotated away more than one step ago, or its device was signed out.
+      // If that device is somehow still signed in, this looks like a copied
+      // token being replayed: end that one device (not every device).
+      if (payload.sid && (await isSessionActive(payload.sid))) {
+        await endSession(payload.sid);
+        writeAuditLog({ userId: payload.userId, action: "REFRESH_TOKEN_REUSE", resource: "UserSession", resourceId: payload.sid, description: "Old refresh token replayed — that device was signed out", ipAddress: clientIp(req) });
+        recordLoginEvent(req, { userId: payload.userId, event: "SESSION_REPLAYED", sessionId: payload.sid, detail: "An old copy of this device's login was used again — the device was signed out" });
+      }
+      refreshFail(res);
       return;
     }
-    if (stored.expiresAt < new Date()) {
-      unauthorized(res, "Refresh token expired or revoked");
+    if (stored.expiresAt < now) { refreshFail(res); return; }
+
+    if (stored.sessionId && !(await isSessionActive(stored.sessionId))) {
+      await prisma.refreshToken.deleteMany({ where: { sessionId: stored.sessionId } });
+      refreshFail(res, "This device was signed out. Please log in again.");
       return;
     }
 
-    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
-    if (!user || !user.isActive) { unauthorized(res); return; }
+    const user = await prisma.user.findUnique({ where: { id: stored.userId } });
+    if (!user || !user.isActive) { refreshFail(res, "Account is inactive"); return; }
 
-    // Rotate: delete old, issue new. Two concurrent requests for the same
-    // token can both pass the findUnique above before either's delete lands
-    // — the loser's delete then throws P2025 ("record to delete does not
-    // exist"), which is just this same race, one step later.
-    try {
-      await prisma.refreshToken.delete({ where: { token: tokenHash } });
-    } catch (err: any) {
-      if (err?.code === "P2025") {
-        await replayRotationOrRevoke(req, res, payload, tokenHash);
+    // The token the browser should have had: itself, or — when an earlier
+    // response got lost — the one that replaced it, if that one is unused.
+    let head = stored;
+    if (stored.replacedById) {
+      const next = await prisma.refreshToken.findUnique({ where: { id: stored.replacedById } });
+      const recent = !!stored.rotatedAt && now.getTime() - stored.rotatedAt.getTime() < ROTATION_GRACE_MS;
+      if (!next || next.replacedById || !recent) {
+        if (stored.sessionId) await endSession(stored.sessionId);
+        writeAuditLog({ userId: user.id, userEmail: user.email, action: "REFRESH_TOKEN_REUSE", resource: "UserSession", resourceId: stored.sessionId ?? undefined, description: "Rotated refresh token replayed after the device moved on — that device was signed out", ipAddress: clientIp(req) });
+        recordLoginEvent(req, { userId: user.id, email: user.email, event: "SESSION_REPLAYED", sessionId: stored.sessionId, detail: "An old copy of this device's login was used again — the device was signed out" });
+        refreshFail(res);
         return;
       }
-      throw err;
+      head = next;
     }
 
-    const newAccessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin });
-    const newTokenId = uuidv4();
-    const newRefreshToken = signRefreshToken({ userId: user.id, tokenId: newTokenId });
+    // Issued before device sessions existed → becomes a session now.
+    let sessionId = head.sessionId;
+    if (!sessionId) {
+      try {
+        sessionId = await adoptLegacySession(req, user);
+      } catch (e) {
+        if (e instanceof DeviceLimitError) {
+          await prisma.refreshToken.deleteMany({ where: { id: head.id } });
+          recordLoginEvent(req, { userId: user.id, email: user.email, event: "DEVICE_LIMIT", detail: `Older login signed out — already signed in on ${e.devices.length} devices` });
+          sendDeviceLimit(res, e.devices);
+          return;
+        }
+        throw e;
+      }
+    }
 
-    await prisma.refreshToken.create({
-      data: { id: newTokenId, token: hashToken(newRefreshToken), userId: user.id, expiresAt: getRefreshExpiryDate() },
+    // Rotate. A concurrent refresh of the same token (two tabs) may claim it
+    // first; then continue from the token that request created instead.
+    let issued: { refreshToken: string; id: string } | null = null;
+    for (let attempt = 0; attempt < 3 && !issued; attempt++) {
+      const newId = uuidv4();
+      const newRefreshToken = signRefreshToken({ userId: user.id, tokenId: newId, sid: sessionId });
+      await prisma.refreshToken.create({
+        data: { id: newId, token: hashToken(newRefreshToken), userId: user.id, sessionId, expiresAt: getRefreshExpiryDate() },
+      });
+      const claim = await prisma.refreshToken.updateMany({
+        where: { id: head.id, replacedById: null },
+        data: { replacedById: newId, rotatedAt: now, sessionId },
+      });
+      if (claim.count === 1) { issued = { refreshToken: newRefreshToken, id: newId }; break; }
+      await prisma.refreshToken.deleteMany({ where: { id: newId } });
+      const fresh = await prisma.refreshToken.findUnique({ where: { id: head.id } });
+      const next = fresh?.replacedById ? await prisma.refreshToken.findUnique({ where: { id: fresh.replacedById } }) : null;
+      if (!next || next.replacedById) break;
+      head = next;
+    }
+    if (!issued) { refreshFail(res, "Please try again."); return; }
+
+    // Keep exactly one previous token per device (the one just replaced).
+    await prisma.refreshToken.deleteMany({
+      where: { sessionId, replacedById: { not: null }, id: { notIn: [head.id, issued.id] } },
     });
+    await touchSession(sessionId, issued.id, req).catch(() => {});
 
-    const responseBody: RefreshPair = { accessToken: newAccessToken, refreshToken: newRefreshToken };
-    // Written BEFORE responding (not fire-and-forget) so a losing concurrent
-    // request's poll above has the best chance of finding it already there.
-    // 20s comfortably covers a mobile retry/reload racing its own in-flight
-    // request without meaningfully widening the window a genuinely stolen
-    // token would need to land in — an attacker would need the exact token
-    // AND to race the legitimate request within ~20s of its real use, not
-    // just possess it at leisure.
-    await cacheService.set(rotationCacheKey(tokenHash), responseBody, 20_000).catch(() => {});
-
-    setAuthCookies(res, newAccessToken, newRefreshToken);
-    ok(res, responseBody);
+    const newAccessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin, sid: sessionId });
+    setAuthCookies(res, newAccessToken, issued.refreshToken);
+    ok(res, { accessToken: newAccessToken, refreshToken: issued.refreshToken });
   } catch (err) {
     serverError(res, err);
   }
@@ -460,7 +459,10 @@ export async function logout(req: Request, res: Response): Promise<void> {
   try {
     const token = (req as any).cookies?.[REFRESH_COOKIE] || req.body?.refreshToken;
     if (token) {
-      await prisma.refreshToken.deleteMany({ where: { token: hashToken(token) } });
+      const stored = await prisma.refreshToken.findUnique({ where: { token: hashToken(token) }, select: { id: true, sessionId: true, userId: true } });
+      if (stored?.sessionId) await endSession(stored.sessionId);
+      else if (stored) await prisma.refreshToken.deleteMany({ where: { id: stored.id } });
+      if (stored) recordLoginEvent(req, { userId: stored.userId, event: "LOGOUT", sessionId: stored.sessionId });
     }
     clearAuthCookies(res);
     ok(res, null, "Logged out successfully");
@@ -622,9 +624,9 @@ export async function resetPassword(req: Request, res: Response): Promise<void> 
       },
     });
     // Revoke all refresh tokens + sessions for security
-    await prisma.refreshToken.deleteMany({ where: { userId: user.id } });
-    await (prisma as any).userSession.updateMany({ where: { userId: user.id }, data: { isActive: false } });
+    await endAllSessions(user.id);
     invalidateUserSecState(user.id); // drop cached auth state so live access tokens die now
+    recordLoginEvent(req, { userId: user.id, email: user.email, event: "PASSWORD_RESET", detail: "Reset with the forgot-password email link — all devices signed out" });
 
     ok(res, null, "Password reset successfully. Please log in.");
   } catch (err) {
@@ -678,6 +680,7 @@ export async function verifyLoginOtp(req: Request, res: Response): Promise<void>
 
     if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
       const mins = Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000);
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "email_otp", detail: `Account locked (${mins} min left)` });
       unauthorized(res, `Account locked. Try again in ${mins} minute${mins !== 1 ? "s" : ""}.`);
       return;
     }
@@ -696,6 +699,7 @@ export async function verifyLoginOtp(req: Request, res: Response): Promise<void>
           : { loginAttempts: attempts },
       });
       writeAuditLog({ userEmail: user.email, userName: user.name, action: "LOGIN_OTP_FAILED", resource: "User", resourceId: user.id, description: locking ? `Account locked ${Math.round(lockMs / 60000)}m after ${attempts} failed attempts` : "Invalid or expired code", ipAddress: getIp(req as any) });
+      recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "email_otp", detail: locking ? `Wrong email code — account locked for ${Math.round(lockMs / 60000)} min` : "Wrong or expired email code" });
       unauthorized(res, locking
         ? `Too many failed attempts. Account locked for ${Math.round(lockMs / 60000)} minute${lockMs > 60000 ? "s" : ""}.`
         : "Invalid or expired code."
@@ -721,7 +725,7 @@ export async function verifyLoginOtp(req: Request, res: Response): Promise<void>
       return;
     }
 
-    await finalizeLogin(req, res, user);
+    await finalizeLogin(req, res, user, "email_otp");
   } catch (err) {
     serverError(res, err);
   }
@@ -757,9 +761,9 @@ export async function changePassword(req: AuthRequest, res: Response): Promise<v
 
     // Kill every other session: revoke refresh tokens and drop cached auth state
     // so still-valid access tokens issued before this change stop working.
-    await prisma.refreshToken.deleteMany({ where: { userId: req.userId! } });
-    await (prisma as any).userSession.updateMany({ where: { userId: req.userId! }, data: { isActive: false } });
+    await endAllSessions(req.userId!);
     invalidateUserSecState(req.userId!);
+    recordLoginEvent(req, { userId: req.userId, email: req.userEmail, event: "PASSWORD_RESET", detail: "Changed by the user — all devices signed out" });
 
     writeAuditLog({ userId: req.userId, userEmail: req.userEmail, action: "PASSWORD_CHANGED", resource: "User", resourceId: req.userId, description: "User changed their password", ipAddress: getIp(req as any) });
     ok(res, null, "Password changed successfully");
@@ -785,6 +789,11 @@ export async function googleLogin(req: Request, res: Response): Promise<void> {
     if (!email) { badRequest(res, "Google account has no email address"); return; }
 
     let user: any = await prisma.user.findUnique({ where: { email } });
+    if (!user && !SELF_SIGNUP) {
+      // Google only signs in an existing login — it never creates one.
+      forbidden(res, `No login uses ${email}. ${NO_SELF_SIGNUP_MESSAGE}`);
+      return;
+    }
     if (!user) {
       const fakePassword = await bcrypt.hash(uuidv4(), 12);
       user = await (prisma as any).user.create({
@@ -806,24 +815,7 @@ export async function googleLogin(req: Request, res: Response): Promise<void> {
 
     if (!user.isActive) { unauthorized(res, "Account is disabled. Contact support."); return; }
 
-    const accessToken  = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin });
-    const tokenId      = uuidv4();
-    const refreshToken = signRefreshToken({ userId: user.id, tokenId });
-    await prisma.refreshToken.create({
-      data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, expiresAt: getRefreshExpiryDate() },
-    });
-
-    const memberships = await prisma.organizationMember.findMany({
-      where: { userId: user.id, isActive: true },
-      include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
-    });
-
-    setAuthCookies(res, accessToken, refreshToken);
-    ok(res, {
-      accessToken, refreshToken,
-      user: { id: user.id, name: user.name, email: user.email, avatar: user.avatar, isSuperAdmin: user.isSuperAdmin },
-      organizations: memberships.map((m: any) => ({ ...m.organization, role: m.role })),
-    });
+    await finalizeLogin(req, res, user, "google");
   } catch (err) { serverError(res, err); }
 }
 
@@ -860,24 +852,7 @@ export async function verifyPhone2FA(req: Request, res: Response): Promise<void>
     const user: any = await prisma.user.findUnique({ where: { id: payload.userId } });
     if (!user || !user.isActive) { unauthorized(res, "Account not found or disabled"); return; }
 
-    const accessToken  = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin });
-    const tokenId      = uuidv4();
-    const refreshToken = signRefreshToken({ userId: user.id, tokenId });
-    await prisma.refreshToken.create({
-      data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, expiresAt: getRefreshExpiryDate() },
-    });
-
-    const memberships = await prisma.organizationMember.findMany({
-      where: { userId: user.id, isActive: true },
-      include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
-    });
-
-    setAuthCookies(res, accessToken, refreshToken);
-    ok(res, {
-      accessToken, refreshToken,
-      user: { id: user.id, name: user.name, email: user.email, avatar: user.avatar, isSuperAdmin: user.isSuperAdmin },
-      organizations: memberships.map((m: any) => ({ ...m.organization, role: m.role })),
-    });
+    await finalizeLogin(req, res, user, "phone_2fa");
   } catch (err) { serverError(res, err); }
 }
 
@@ -962,7 +937,7 @@ export async function loginPhoneOtp(req: Request, res: Response): Promise<void> 
       return;
     }
 
-    await finalizeLogin(req, res, user);
+    await finalizeLogin(req, res, user, "phone_otp");
   } catch (err) { serverError(res, err); }
 }
 

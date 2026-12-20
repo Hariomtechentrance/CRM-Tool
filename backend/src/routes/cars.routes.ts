@@ -12,7 +12,7 @@ import {
   getCarsStats, getSalesReport, getMonthlyLeadReport, getCarsReportSummary, listWarranties,
   listHistoricalStats, bulkImportHistoricalStats, deleteHistoricalStat,
   listCarsAssigneeLabels, addCarsAssigneeLabel,
-  listCarsSourceLabels, addCarsSourceLabel,
+  listCarsSourceLabels, getCarsCustomCatalog, addCarsCustomCatalogEntry, addCarsSourceLabel,
 } from "../controllers/cars.controller";
 
 const router = Router();
@@ -33,6 +33,8 @@ router.get("/reports/summary",      requireAnyCarsSection(), getCarsReportSummar
 router.get("/assignee-labels",       requireAnyCarsSection(), listCarsAssigneeLabels);
 router.post("/assignee-labels",      requireAnyCarsSection(), addCarsAssigneeLabel);
 router.get("/source-labels",         requireAnyCarsSection(), listCarsSourceLabels);
+router.get("/custom-catalog",        requireAnyCarsSection(), getCarsCustomCatalog);
+router.post("/custom-catalog",       requireAnyCarsSection(), addCarsCustomCatalogEntry);
 router.post("/source-labels",        requireAnyCarsSection(), addCarsSourceLabel);
 
 router.get("/historical-stats",              requireCarsSection("VEHICLES_INSURANCE"), listHistoricalStats);

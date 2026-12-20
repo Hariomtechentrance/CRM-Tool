@@ -1,6 +1,5 @@
 import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import { v4 as uuidv4 } from "uuid";
 import { prisma } from "../lib/prisma";
 import { OrgRequest } from "../middleware/orgContext";
 import { AuthRequest } from "../middleware/auth";
@@ -17,9 +16,9 @@ import { isStrongPassword } from "./auth.controller";
 import { invalidateUserSecState } from "../middleware/auth";
 import { writeAuditLog, getIp } from "../utils/auditLog";
 import { nextEmployeeCode } from "../utils/employeeLookup";
-import { hashToken } from "../utils/tokenHash";
-import { signAccessToken, signRefreshToken, getRefreshExpiryDate } from "../lib/jwt";
-import { setAuthCookies } from "../lib/authCookies";
+import { startSession } from "../lib/deviceSessions";
+import { recordLoginEvent } from "../lib/loginEvents";
+import { modulesNotEnabled, notEnabledMessage } from "./accessControl.controller";
 import { MemberRole, Prisma } from "@prisma/client";
 import { google } from "googleapis";
 
@@ -33,6 +32,12 @@ const SUPER_ADMIN_ONLY_MODULES = ["CARS"];
 // ── Create Organization ──────────────────────────────────────
 export async function createOrganization(req: AuthRequest, res: Response): Promise<void> {
   try {
+    // New organisations (with their modules and admin login) are created from
+    // the super-admin panel only — see superAdmin.controller createUser().
+    if (!req.isSuperAdmin) {
+      forbidden(res, "New organisations are set up by the BusinessOS team. Contact them to add one.");
+      return;
+    }
     const parsed = createOrgSchema.safeParse(req.body);
     if (!parsed.success) { badRequest(res, "Validation failed", parsed.error.flatten().fieldErrors); return; }
 
@@ -236,6 +241,9 @@ export async function inviteMember(req: OrgRequest, res: Response): Promise<void
     });
     if (existingInvite) { conflict(res, "An invite has already been sent to this email"); return; }
 
+    const notEnabled = await modulesNotEnabled(req.organizationId!, allowedModules ?? []);
+    if (notEnabled.length) { badRequest(res, notEnabledMessage(notEnabled)); return; }
+
     const org = await prisma.organization.findUnique({ where: { id: req.organizationId }, select: { name: true } });
     const inviter = await prisma.user.findUnique({ where: { id: req.userId }, select: { name: true } });
 
@@ -399,14 +407,8 @@ export async function registerViaInvite(req: Request, res: Response): Promise<vo
       return newUser;
     });
 
-    const accessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: false });
-    const tokenId = uuidv4();
-    const refreshToken = signRefreshToken({ userId: user.id, tokenId });
-    await prisma.refreshToken.create({
-      data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, expiresAt: getRefreshExpiryDate() },
-    });
-
-    setAuthCookies(res, accessToken, refreshToken);
+    const { accessToken, refreshToken, sessionId } = await startSession(req, res, { id: user.id, email: user.email, isSuperAdmin: false });
+    recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN", method: "invite", sessionId, detail: "First sign-in after accepting an invite" });
     created(res, {
       accessToken, refreshToken,
       user: { id: user.id, name: user.name, email: user.email, avatar: null, isSuperAdmin: false },
@@ -624,6 +626,7 @@ export async function resetMemberPassword(req: OrgRequest, res: Response): Promi
     // platform-wide refresh-token revoke, since this user may belong to
     // other orgs too.
     invalidateUserSecState(memberId);
+    recordLoginEvent(null, { userId: memberId, event: "PASSWORD_RESET", detail: `Reset by ${req.userEmail ?? "an admin"} (organisation admin)` });
     writeAuditLog({ organizationId: req.organizationId!, userId: req.userId, userEmail: req.userEmail, action: "MEMBER_PASSWORD_RESET", resource: "User", resourceId: memberId, description: `Reset password for member (${target.role})`, ipAddress: getIp(req as any) });
     ok(res, null, "Password reset");
   } catch (err) {

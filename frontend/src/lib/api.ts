@@ -24,6 +24,36 @@ const api = axios.create({
   withCredentials: true,
 });
 
+// ── This browser's device id ─────────────────────────────────
+// A random id kept in localStorage and sent with every request. The server
+// uses it only to recognise "the same browser logging in again", so that
+// re-login replaces this browser's old session instead of using up another
+// of the account's device slots (3 at a time). Survives logout on purpose.
+const DEVICE_KEY = "bos-device-id";
+export function getDeviceId(): string {
+  let id = localStorage.getItem(DEVICE_KEY);
+  if (!id || !/^[A-Za-z0-9-]{8,64}$/.test(id)) {
+    id = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    localStorage.setItem(DEVICE_KEY, id);
+  }
+  return id;
+}
+
+// ── Server clock offset ───────────────────────────────────────
+// Auth calls carry X-Request-Timestamp and the server rejects one more than
+// 5 minutes off its own clock. A PC whose clock is wrong used to fail every
+// login and token refresh (and so got logged out); now the app learns the
+// server's time and stamps requests with that instead.
+let clockOffsetMs = Number(sessionStorage.getItem("bos-clock-offset") || 0) || 0;
+function learnServerTime(serverTimeMs: number) {
+  const off = serverTimeMs - Date.now();
+  clockOffsetMs = Math.abs(off) > 60_000 ? off : 0;
+  sessionStorage.setItem("bos-clock-offset", String(clockOffsetMs));
+}
+export function serverNow(): number { return Date.now() + clockOffsetMs; }
+
 // ── One-time migration off the localStorage refresh/access tokens ─
 // Pre-cookie sessions may still have a refreshToken (or accessToken) sitting
 // in localStorage from before either moved to httpOnly cookies. Redeem the
@@ -40,7 +70,7 @@ function migrateLegacyRefreshToken(): Promise<void> {
   }
   legacyMigration = axios
     .post(`${BASE_URL}/auth/refresh`, { refreshToken: legacy },
-      { withCredentials: true, headers: { "X-Request-Timestamp": String(Date.now()) } })
+      { withCredentials: true, headers: { "X-Request-Timestamp": String(serverNow()), "X-Device-Id": getDeviceId() } })
     .catch(() => { /* dead token — next 401 sends the user to login */ })
     .then(() => {}) // normalize to void — the response sets cookies directly, nothing to store
     .finally(() => { localStorage.removeItem("refreshToken"); localStorage.removeItem("accessToken"); });
@@ -54,7 +84,8 @@ api.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
   await migrateLegacyRefreshToken();
   const orgId = localStorage.getItem("activeOrgId");
   if (orgId) config.headers["x-organization-id"] = orgId;
-  config.headers["x-request-timestamp"] = String(Date.now());
+  config.headers["x-request-timestamp"] = String(serverNow());
+  config.headers["x-device-id"] = getDeviceId();
   // Belt-and-suspenders alongside the httpOnly bos_access cookie: iOS
   // Safari (and every iOS browser, all WebKit) applies Intelligent Tracking
   // Prevention to cross-site cookies by default, which can silently block
@@ -83,7 +114,7 @@ function notifyRefresh(ok: boolean) { refreshSubscribers.forEach((cb) => cb(ok))
 // token now revokes the whole session family — so only one tab may redeem at a
 // time. Others wait for the shared lock to clear, then retry (cookie is fresh).
 const REFRESH_LOCK_KEY = "authRefreshLock";
-const REFRESH_LOCK_TTL = 8000;
+const REFRESH_LOCK_TTL = 20000;
 
 function acquireRefreshLock(): boolean {
   const existing = Number(localStorage.getItem(REFRESH_LOCK_KEY) || 0);
@@ -111,27 +142,64 @@ function waitForOtherTabRefresh(): Promise<void> {
   });
 }
 
-async function performRefresh(): Promise<boolean> {
+// "denied"      — the server says this session is over (logged out elsewhere,
+//                 signed out by an admin, device limit, expired): log out.
+// "unavailable" — network down, timeout, server restarting or busy: NOT a
+//                 logout. The request fails; the next one tries again.
+type RefreshOutcome = { kind: "ok" } | { kind: "denied"; message?: string } | { kind: "unavailable" };
+const RETRY_DELAYS_MS = [2000, 5000, 10000];
+
+async function performRefresh(): Promise<RefreshOutcome> {
   // Cookie carries the refresh token; body is empty. /auth/refresh is behind
   // replayGuard, hence the timestamp header. The response's Set-Cookie
   // headers refresh bos_access/bos_refresh directly for cookie-capable
   // clients; the body also carries the new accessToken, which is stored
   // here purely to keep the Authorization-header fallback above valid past
   // the first refresh (see the request interceptor's comment).
-  const { data } = await axios.post(`${BASE_URL}/auth/refresh`, {}, {
-    withCredentials: true,
-    headers: { "X-Request-Timestamp": String(Date.now()) },
-  });
-  const newAccessToken = data?.data?.accessToken;
-  if (newAccessToken) useAuthStore.getState().setAccessToken(newAccessToken);
-  return true;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const { data } = await axios.post(`${BASE_URL}/auth/refresh`, {}, {
+        withCredentials: true,
+        timeout: 60000, // a cold-starting server can take this long — waiting beats logging out
+        headers: { "X-Request-Timestamp": String(serverNow()), "X-Device-Id": getDeviceId() },
+      });
+      const newAccessToken = data?.data?.accessToken;
+      if (newAccessToken) useAuthStore.getState().setAccessToken(newAccessToken);
+      return { kind: "ok" };
+    } catch (e) {
+      const res = (e as AxiosError<{ code?: string; message?: string; serverTime?: number }>).response;
+      if (res?.status === 400 && res.data?.code === "CLOCK_SKEW" && typeof res.data.serverTime === "number") {
+        learnServerTime(res.data.serverTime);
+        continue;
+      }
+      if (res && (res.status === 401 || res.status === 403 || res.status === 400)) {
+        return { kind: "denied", message: res.data?.message };
+      }
+      if (attempt < RETRY_DELAYS_MS.length) await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+    }
+  }
+  return { kind: "unavailable" };
 }
 
 api.interceptors.response.use(
-  (res) => res,
+  (res) => {
+    // Same-origin responses expose Date — correct a badly-set PC clock before
+    // it ever trips the server's 5-minute window.
+    const date = res.headers?.date as string | undefined;
+    const t = date ? Date.parse(date) : NaN;
+    if (!Number.isNaN(t) && Math.abs(t - serverNow()) > 120_000) learnServerTime(t);
+    return res;
+  },
   async (error: AxiosError) => {
-    const original = error.config as (InternalAxiosRequestConfig & { _retry?: boolean; _dbRetry?: number }) | undefined;
+    const original = error.config as (InternalAxiosRequestConfig & { _retry?: boolean; _dbRetry?: number; _clockRetry?: boolean }) | undefined;
     if (!original) return Promise.reject(error);
+
+    const body = error.response?.data as { code?: string; serverTime?: number } | undefined;
+    if (error.response?.status === 400 && body?.code === "CLOCK_SKEW" && typeof body.serverTime === "number" && !original._clockRetry) {
+      original._clockRetry = true;
+      learnServerTime(body.serverTime);
+      return api(original);
+    }
 
     if (error.response?.status === 503 && (error.response.data as { retryable?: boolean })?.retryable) {
       const retries = original._dbRetry ?? 0;
@@ -174,22 +242,21 @@ api.interceptors.response.use(
       }
 
       if (!acquireRefreshLock()) {
-        try {
-          await waitForOtherTabRefresh();
-          return api(original);
-        } catch {
-          hardLogout(); return Promise.reject(error);
-        }
+        // Another tab is refreshing. Whether it worked or not, retry once —
+        // a still-dead session just fails this request (no logout from here).
+        await waitForOtherTabRefresh().catch(() => {});
+        return api(original);
       }
 
       isRefreshing = true;
       try {
-        const ok = await performRefresh();
-        notifyRefresh(ok);
-        return api(original);
-      } catch {
+        const outcome = await performRefresh();
+        if (outcome.kind === "ok") {
+          notifyRefresh(true);
+          return api(original);
+        }
         notifyRefresh(false);
-        hardLogout();
+        if (outcome.kind === "denied") hardLogout(outcome.message);
         return Promise.reject(error);
       } finally {
         isRefreshing = false;
@@ -200,7 +267,11 @@ api.interceptors.response.use(
   }
 );
 
-function hardLogout() {
+// Ends this browser's login and shows the login page — only when the server
+// has said the session is over. `reason` is shown there (e.g. "This device
+// was signed out" or the device-limit message).
+function hardLogout(reason?: string) {
+  if (reason) sessionStorage.setItem("bos-logout-reason", reason);
   localStorage.removeItem("accessToken");
   localStorage.removeItem("refreshToken");
   localStorage.removeItem("activeOrgId");

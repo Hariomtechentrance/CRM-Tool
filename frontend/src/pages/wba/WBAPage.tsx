@@ -7,7 +7,8 @@ import { formatDate } from "@/lib/utils";
 
 // ── Access level, fetched from the backend (not derived from the generic
 // platform role) — see wba.controller.ts for why. OWNER = the org owner,
-// full control incl. staffing. PM = runs status/deadlines, can't staff.
+// full control incl. staffing. PM = the Project Manager or an org Admin:
+// runs status/deadlines (staffing in this form is owner-only).
 // LEADERSHIP = read-only visibility everywhere. STAFF = sees only their own.
 type WBALevel = "OWNER" | "PM" | "LEADERSHIP" | "STAFF";
 const CAN_SEE_ALL: WBALevel[] = ["OWNER", "PM", "LEADERSHIP"];

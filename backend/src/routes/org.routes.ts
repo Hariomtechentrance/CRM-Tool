@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../middleware/auth";
 import { requireOrgContext } from "../middleware/orgContext";
+import { listMemberSessions, revokeMemberSession } from "../controllers/session.controller";
 import {
   createOrganization,
   getMyOrganizations,
@@ -48,6 +49,9 @@ router.delete("/current/members/invites/:inviteId", requireOrgContext, cancelInv
 router.patch("/current/members/:memberId/role", requireOrgContext, updateMemberRole);
 router.patch("/current/members/:memberId/password", requireOrgContext, resetMemberPassword);
 router.delete("/current/members/:memberId", requireOrgContext, removeMember);
+// A member's signed-in devices (owner/admin) — see the 3-device limit in lib/deviceSessions.ts
+router.get("/current/members/:userId/devices", requireOrgContext, listMemberSessions);
+router.delete("/current/members/:userId/devices/:sessionId", requireOrgContext, revokeMemberSession);
 router.post("/current/module-requests", requireOrgContext, requestOrgModule);
 router.get("/current/module-requests", requireOrgContext, listOrgModuleRequests);
 router.post("/current/employees", requireOrgContext, createOrgEmployee);

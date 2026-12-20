@@ -216,6 +216,9 @@ const carLeadSchema = z.object({
   assignedToId: z.string().optional(),
   nextFollowUpDate: z.string().optional(),
   convertedVehicleId: z.string().optional(),
+  // Date the enquiry came in (YYYY-MM-DD) — stored as createdAt, which is
+  // what every report and the Enquiry Date column already use. Defaults to now.
+  enquiryDate: z.string().optional(),
 
   // Shared buyer/seller
   location: z.string().optional(),
@@ -376,7 +379,8 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
     if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const where: any = { organizationId: req.organizationId!, isDoNotCall: dnc === "true" };
-    if (status) where.status = status;
+    // status=ALL: every rating, Lost / Not Interested included.
+    if (status && status !== "ALL") where.status = status;
     if (leadStage) where.leadStage = leadStage;
     if (assignedToId) where.assignedToId = assignedToId;
     // "Not Contacted" worklist — see notContactedWhere() above. Bounded to a
@@ -452,14 +456,21 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
     const ownLeads = await shreyaCarsOwnLeadsScope(req);
     if (ownLeads) where.assignedToId = ownLeads.assignedToId;
     if (search) {
-      where.OR = [
+      const searchOr = [
         { name: { contains: search, mode: "insensitive" } },
         { phone: { contains: search } },
         { email: { contains: search, mode: "insensitive" } },
         { interestedMake: { contains: search, mode: "insensitive" } },
         { interestedModel: { contains: search, mode: "insensitive" } },
       ];
+      // Combine with the follow-up worklist's own OR instead of replacing it
+      // (searching inside "Due" used to drop the due-date condition).
+      if (where.OR) { where.AND = [...(where.AND ?? []), { OR: where.OR }, { OR: searchOr }]; delete where.OR; }
+      else where.OR = searchOr;
     }
+    // Closed-as-lost leads (Lost / Not Interested) leave the everyday lists;
+    // pick them in the Status filter, or find them by searching.
+    if (!status && !search && !followUp) where.status = { notIn: ["LOST", "NOT_INTERESTED"] };
     // Explicit follow-up dates first (most overdue first); never-contacted
     // leads have no date to sort by, so Postgres puts them last by default —
     // a secondary sort by newest-first keeps the freshest enquiries at the
@@ -647,6 +658,26 @@ export async function getCarLead(req: OrgRequest, res: Response): Promise<void> 
   } catch (e) { serverError(res, e); }
 }
 
+// "YYYY-MM-DD" from the form → the lead's createdAt. Today keeps the current
+// time (so same-day enquiries still sort newest-first); an earlier date is
+// stored at midday IST so it can't slip to the neighbouring day in any
+// timezone. null = not given, "invalid" = bad or in the future.
+function istYmd(d: Date): string {
+  return new Date(d.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10);
+}
+function istTodayYmd(): string {
+  return istYmd(new Date());
+}
+function enquiryDateToCreatedAt(v: string | undefined): Date | null | "invalid" {
+  if (!v) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return "invalid";
+  const today = istTodayYmd();
+  if (v > today || v < "2000-01-01") return "invalid";
+  if (v === today) return new Date();
+  const d = new Date(`${v}T12:00:00+05:30`);
+  return Number.isNaN(d.getTime()) ? "invalid" : d;
+}
+
 export async function createCarLead(req: OrgRequest, res: Response): Promise<void> {
   try {
     const parsed = carLeadSchema.safeParse(req.body);
@@ -670,6 +701,14 @@ export async function createCarLead(req: OrgRequest, res: Response): Promise<voi
       badRequest(res, "A next follow-up date is required for this call outcome", { nextFollowUpDate: ["Required when Lead Status is CNR, Busy, or Product Not Found"] });
       return;
     }
+    // Every new Buyer / Seller enquiry gets a follow-up date, so none is
+    // forgotten (bulk import and pre-orders are separate paths).
+    if ((data.leadType === "BUYER" || data.leadType === "SELLER") && !data.nextFollowUpDate) {
+      badRequest(res, "Next follow-up date is required when adding a lead", { nextFollowUpDate: ["Required"] });
+      return;
+    }
+    const enquiryAt = enquiryDateToCreatedAt(data.enquiryDate);
+    if (enquiryAt === "invalid") { badRequest(res, "Enquiry date can't be in the future", { enquiryDate: ["Invalid date"] }); return; }
     if (data.source === "OTHER" && !data.sourceOther?.trim()) {
       badRequest(res, "Please specify the lead source", { sourceOther: ["Required when Lead Source is Other"] });
       return;
@@ -729,6 +768,7 @@ export async function createCarLead(req: OrgRequest, res: Response): Promise<voi
         showroomHistory: data.showroomHistory,
         hypothecationStatus: data.hypothecationStatus,
         refurbNotes: data.refurbNotes || undefined,
+        ...(enquiryAt ? { createdAt: enquiryAt } : {}),
       },
     });
     bustCache(req.organizationId!, "/api/cars");
@@ -750,6 +790,14 @@ export async function updateCarLead(req: OrgRequest, res: Response): Promise<voi
     // leadType/status schema defaults: a Seller lead became a Buyer lead and
     // its status reset to NEW.
     const data = onlyProvided(req.body, parsed.data);
+    // Enquiry date is stored as createdAt, not a column of its own. The edit
+    // form sends it back on every save: only an actual change of the date
+    // moves createdAt, so an unrelated edit keeps the original time.
+    const enquiryAt = data.enquiryDate && data.enquiryDate === istYmd(new Date(existing.createdAt))
+      ? null
+      : enquiryDateToCreatedAt(data.enquiryDate);
+    delete data.enquiryDate;
+    if (enquiryAt === "invalid") { badRequest(res, "Enquiry date can't be in the future", { enquiryDate: ["Invalid date"] }); return; }
     // Shreya Cars: reassigning a lead to a different salesperson is Owner-
     // only — a staff login can update their own lead's status/notes/follow-
     // up freely, but not who it's assigned to. The Edit form sends the
@@ -789,6 +837,7 @@ export async function updateCarLead(req: OrgRequest, res: Response): Promise<voi
       where: { id: existing.id },
       data: {
         ...data,
+        ...(enquiryAt ? { createdAt: enquiryAt } : {}),
         name: data.name !== undefined ? up(data.name) : undefined,
         interestedMake: data.interestedMake !== undefined ? up(data.interestedMake) : undefined,
         interestedModel: data.interestedModel !== undefined ? up(data.interestedModel) : undefined,
@@ -1225,9 +1274,17 @@ export async function bulkImportCarLeads(req: OrgRequest, res: Response): Promis
     // One query for every phone number this org already has for this
     // leadType, instead of a findFirst per row — the real bottleneck once a
     // sheet runs into the thousands of rows.
+    // Compared by the last 10 digits, so "+91 98765 43210", "098765-43210"
+    // and "9876543210" are the same customer — re-importing a sheet whose
+    // numbers are formatted differently no longer adds them all again.
+    const phoneKey = (p: string | null | undefined): string | null => {
+      const d = String(p ?? "").replace(/\D/g, "");
+      return d.length >= 10 ? d.slice(-10) : (d || null);
+    };
     const existingPhones = new Set(
       (await db().carLead.findMany({ where: { organizationId: orgId, leadType, phone: { not: null } }, select: { phone: true } }))
-        .map((l: { phone: string }) => l.phone)
+        .map((l: { phone: string }) => phoneKey(l.phone))
+        .filter(Boolean)
     );
 
     for (let i = 0; i < rawLeads.length; i += batchSize) {
@@ -1250,8 +1307,9 @@ export async function bulkImportCarLeads(req: OrgRequest, res: Response): Promis
           // Scoped to the same leadType — the same phone number is a real,
           // separate lead if they're a buyer in one sheet and a seller in
           // another, not a duplicate of each other.
-          if (existingPhones.has(phone)) { results.skipped++; continue; }
-          existingPhones.add(phone); // guards duplicate phones within the same sheet too
+          const key = phoneKey(phone);
+          if (key && existingPhones.has(key)) { results.skipped++; continue; }
+          if (key) existingPhones.add(key); // guards duplicate phones within the same sheet too
         }
 
         // Explicit Budget Minimum/Maximum columns win over a single free-text
@@ -1666,6 +1724,56 @@ export async function addCarsAssigneeLabel(req: OrgRequest, res: Response): Prom
 // CarLeadSource enum. Selecting one stores source="OTHER" +
 // sourceOther=<this label>, so no enum migration is ever needed as the
 // list grows. See Organization.carsSourceLabels.
+// ── Custom makes / models / variants ─────────────────────────
+// The dropdown catalog lives in the frontend (vehicleCatalog.ts). Anything
+// someone types under "Other" is remembered here per org, so it's offered in
+// the dropdowns next time instead of having to be typed again.
+interface CarsCustomCatalog { makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]> }
+const ANY_PARENT = "*";
+function readCustomCatalog(raw: unknown): CarsCustomCatalog {
+  const c = (raw && typeof raw === "object" ? raw : {}) as Partial<CarsCustomCatalog>;
+  return {
+    makes: Array.isArray(c.makes) ? c.makes.filter((x) => typeof x === "string") : [],
+    models: c.models && typeof c.models === "object" ? c.models : {},
+    variants: c.variants && typeof c.variants === "object" ? c.variants : {},
+  };
+}
+const customCatalogSchema = z.object({
+  kind: z.enum(["make", "model", "variant"]),
+  value: z.string().trim().min(1).max(60),
+  // make (for a model) or model (for a variant); omitted → offered under any.
+  parent: z.string().trim().max(60).optional(),
+});
+
+export async function getCarsCustomCatalog(req: OrgRequest, res: Response): Promise<void> {
+  try {
+    if (!(await hasAnyCarsSectionAccess(req))) { forbidden(res, "You do not have access to the Cars module."); return; }
+    const org = await prisma.organization.findUnique({ where: { id: req.organizationId! }, select: { carsCustomCatalog: true } });
+    ok(res, readCustomCatalog(org?.carsCustomCatalog));
+  } catch (e) { serverError(res, e); }
+}
+
+export async function addCarsCustomCatalogEntry(req: OrgRequest, res: Response): Promise<void> {
+  try {
+    if (!(await hasAnyCarsSectionAccess(req))) { forbidden(res, "You do not have access to the Cars module."); return; }
+    const parsed = customCatalogSchema.safeParse(req.body);
+    if (!parsed.success) { badRequest(res, "Validation failed", parsed.error.flatten().fieldErrors); return; }
+    const value = up(parsed.data.value)!;
+    const parent = parsed.data.parent ? up(parsed.data.parent)! : ANY_PARENT;
+    const org = await prisma.organization.findUnique({ where: { id: req.organizationId! }, select: { carsCustomCatalog: true } });
+    const cat = readCustomCatalog(org?.carsCustomCatalog);
+    const addTo = (list: string[] | undefined): string[] => {
+      const l = Array.isArray(list) ? list : [];
+      return l.some((x) => x.toUpperCase() === value.toUpperCase()) ? l : [...l, value].slice(-500);
+    };
+    if (parsed.data.kind === "make") cat.makes = addTo(cat.makes);
+    else if (parsed.data.kind === "model") cat.models[parent] = addTo(cat.models[parent]);
+    else cat.variants[parent] = addTo(cat.variants[parent]);
+    await prisma.organization.update({ where: { id: req.organizationId! }, data: { carsCustomCatalog: cat as any } });
+    ok(res, cat);
+  } catch (e) { serverError(res, e); }
+}
+
 export async function listCarsSourceLabels(req: OrgRequest, res: Response): Promise<void> {
   try {
     if (!(await hasAnyCarsSectionAccess(req))) { forbidden(res, "You do not have access to the Cars module."); return; }
@@ -1808,11 +1916,18 @@ export async function bulkImportVehicles(req: OrgRequest, res: Response): Promis
     // sequential round-trips and the real reason large imports timed out.
     // Compared as regNoKey()s, so spacing differences still match and "NEW"
     // placeholders never block each other.
-    const existingRegNos = new Set(
-      (await db().vehicle.findMany({ where: { organizationId: orgId, registrationNo: { not: null } }, select: { registrationNo: true } }))
-        .map((v: { registrationNo: string }) => regNoKey(v.registrationNo))
-        .filter(Boolean)
-    );
+    const existingVehicles: { registrationNo: string | null; chassisNo: string | null; engineNo: string | null }[] =
+      await db().vehicle.findMany({ where: { organizationId: orgId }, select: { registrationNo: true, chassisNo: true, engineNo: true } });
+    const existingRegNos = new Set(existingVehicles.map((v) => regNoKey(v.registrationNo)).filter(Boolean));
+    // A new car's reg number is often blank or "NEW" — then the chassis /
+    // engine number is what identifies it, so re-importing the same sheet
+    // doesn't add those cars a second time.
+    const idKey = (v?: string | null): string | null => {
+      const k = String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      return k.length >= 5 ? k : null;
+    };
+    const existingChassis = new Set(existingVehicles.map((v) => idKey(v.chassisNo)).filter(Boolean));
+    const existingEngines = new Set(existingVehicles.map((v) => idKey(v.engineNo)).filter(Boolean));
 
     async function importRow(rawRow: Record<string, any>) {
       // Object.create(null): a sheet column literally named "__proto__"
@@ -1829,6 +1944,12 @@ export async function bulkImportVehicles(req: OrgRequest, res: Response): Promis
       if (regKey) {
         if (existingRegNos.has(regKey)) { results.skipped++; return; }
         existingRegNos.add(regKey); // guards duplicate reg numbers within the same sheet too
+      } else {
+        const chassisKey = idKey(vpick(row, VEHICLE_FIELD_ALIASES.chassisNo));
+        const engineKey = idKey(vpick(row, VEHICLE_FIELD_ALIASES.engineNo));
+        if ((chassisKey && existingChassis.has(chassisKey)) || (engineKey && existingEngines.has(engineKey))) { results.skipped++; return; }
+        if (chassisKey) existingChassis.add(chassisKey);
+        if (engineKey) existingEngines.add(engineKey);
       }
 
       const vehicle = await db().vehicle.create({
@@ -2501,19 +2622,12 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     const assignedToId = typeof req.query.assignedToId === "string" && req.query.assignedToId ? req.query.assignedToId : undefined;
     const leadScope = { ...(assignedToId ? { assignedToId } : {}), ...ownLeads, ...(dateRange ? { createdAt: dateRange } : {}) };
 
-    const [totalLeads, byStatus, buyerLeads, byStatusBuyer, sellerLeads, byStatusSeller, totalVehicles, inStock, sold, expiringSoonRows] = await Promise.all([
-      db().carLead.count({ where: { organizationId: orgId, isDoNotCall: false, ...leadScope } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, isDoNotCall: false, ...leadScope }, _count: true }),
-      // Buyer/Seller are shown as separate tabs in the UI, so "Total Leads /
-      // Hot / Urgent" needs its own count per category — a single combined
-      // number was hiding how many of each type there actually were.
-      db().carLead.count({ where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...leadScope } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "BUYER", isDoNotCall: false, ...leadScope }, _count: true }),
-      db().carLead.count({ where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...leadScope } }),
-      db().carLead.groupBy({ by: ["status"], where: { organizationId: orgId, leadType: "SELLER", isDoNotCall: false, ...leadScope }, _count: true }),
-      db().vehicle.count({ where: { organizationId: orgId, isDoNotCall: false } }),
-      db().vehicle.count({ where: { organizationId: orgId, status: "IN_STOCK", isDoNotCall: false } }),
-      db().vehicle.count({ where: { organizationId: orgId, status: "SOLD", isDoNotCall: false } }),
+    // One grouped count each for leads and vehicles; every tile total is
+    // summed from them. Was ten separate queries per page load — on a busy
+    // org that alone tied up the connection pool (Shreya Cars #7 "slow").
+    const [leadGroups, vehicleGroups, expiringSoonRows] = await Promise.all([
+      db().carLead.groupBy({ by: ["leadType", "status"], where: { organizationId: orgId, isDoNotCall: false, ...leadScope }, _count: true }),
+      db().vehicle.groupBy({ by: ["status"], where: { organizationId: orgId, isDoNotCall: false }, _count: true }),
       // Counted directly in Postgres instead of pulling every vehicle (+ its
       // insurance history) into Node just to filter in JS — at real data
       // volumes (tens of thousands of vehicles) that findMany was the
@@ -2534,6 +2648,23 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
       // modal from the start, not only after a bulk import has ever run.
       ensureStandardCarCustomFields(orgId),
     ]);
+    type Row = { leadType?: string; status: string; _count: number };
+    const statusCounts = (rows: Row[]) => {
+      const m = new Map<string, number>();
+      for (const r of rows) m.set(r.status, (m.get(r.status) ?? 0) + r._count);
+      return [...m].map(([status, _count]) => ({ status, _count }));
+    };
+    const sum = (rows: Row[]) => rows.reduce((n, r) => n + r._count, 0);
+    const leadRows = leadGroups as unknown as Row[];
+    const buyerRows = leadRows.filter(r => r.leadType === "BUYER");
+    const sellerRows = leadRows.filter(r => r.leadType === "SELLER");
+    const totalLeads = sum(leadRows), byStatus = statusCounts(leadRows);
+    const buyerLeads = sum(buyerRows), byStatusBuyer = statusCounts(buyerRows);
+    const sellerLeads = sum(sellerRows), byStatusSeller = statusCounts(sellerRows);
+    const vRows = vehicleGroups as unknown as Row[];
+    const totalVehicles = sum(vRows);
+    const inStock = vRows.find(r => r.status === "IN_STOCK")?._count ?? 0;
+    const sold = vRows.find(r => r.status === "SOLD")?._count ?? 0;
 
     const expiringSoon = Number(expiringSoonRows[0]?.count ?? 0);
 

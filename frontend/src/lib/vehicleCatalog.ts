@@ -163,9 +163,17 @@ export function yearOptions(): number[] {
   return years;
 }
 
+// Saved leads store make/model in capitals ("MARUTI SUZUKI"), so lookups
+// ignore case — otherwise reopening a lead lost its model/variant lists.
+const ci = (m: Record<string, string[]>) => new Map(Object.entries(m).map(([k, v]) => [k.toLowerCase(), v]));
+const MODELS_CI = ci(MODELS_BY_MAKE);
+const VARIANTS_CI = ci(VARIANTS_BY_MODEL);
+const GENERIC_VARIANTS_CI = ci(GENERIC_VARIANTS_BY_MAKE);
+const key = (s: string) => (s ?? "").trim().toLowerCase();
+
 /** Models for a given make; empty array (not an error) for an unknown make. */
 export function modelsForMake(make: string): string[] {
-  return MODELS_BY_MAKE[make] ?? [];
+  return MODELS_BY_MAKE[make] ?? MODELS_CI.get(key(make)) ?? [];
 }
 
 /**
@@ -175,5 +183,6 @@ export function modelsForMake(make: string): string[] {
  * with hand-picked variant lists.
  */
 export function variantsForModel(make: string, model: string): string[] {
-  return VARIANTS_BY_MODEL[`${make}|${model}`] ?? GENERIC_VARIANTS_BY_MAKE[make] ?? [];
+  return VARIANTS_BY_MODEL[`${make}|${model}`] ?? VARIANTS_CI.get(`${key(make)}|${key(model)}`)
+    ?? GENERIC_VARIANTS_BY_MAKE[make] ?? GENERIC_VARIANTS_CI.get(key(make)) ?? [];
 }

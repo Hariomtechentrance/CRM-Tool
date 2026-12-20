@@ -7,6 +7,9 @@ import {
   adminDisable2FA, listModuleRequests, resolveModuleRequest,
 } from "../controllers/superAdmin.controller";
 import { listDemoRequests, updateDemoRequest } from "../controllers/contact.controller";
+import {
+  getOrgLogins, getUserLoginActivity, superAdminSignOutDevice, superAdminSignOutAll, superAdminResetPassword,
+} from "../controllers/superAdminLogins.controller";
 
 const router = Router();
 router.use(authenticate, requireSuperAdmin);
@@ -20,6 +23,13 @@ router.post("/users",        createUser);
 router.patch("/users/:id/toggle-active", toggleUserActive);
 router.patch("/users/:id/super-admin",   makeSuperAdmin);
 router.post("/users/:id/disable-2fa",    adminDisable2FA);
+
+// Logins & Devices — who is signed in where, login history, sign out, reset password
+router.get("/organizations/:id/logins",           getOrgLogins);
+router.get("/users/:id/login-activity",           getUserLoginActivity);
+router.delete("/users/:id/sessions/:sessionId",   superAdminSignOutDevice);
+router.delete("/users/:id/sessions",              superAdminSignOutAll);
+router.post("/users/:id/reset-password",          superAdminResetPassword);
 
 // Demo / access requests from landing page
 router.get("/demo-requests",         listDemoRequests);

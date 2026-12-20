@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import api from "@/lib/api";
+import { getApiError } from "@/lib/utils";
 import { useAuthStore } from "@/stores/authStore";
 import { ALL_MODULES, expandCarsModule } from "@/lib/modules";
-import { Settings, Building2, Users, Shield, X, Plus, Check, Zap, Lock, SmartphoneNfc, UserCog, Phone, Trash2, KeyRound } from "lucide-react";
+import { Settings, Building2, Users, X, Plus, Check, Lock, SmartphoneNfc, UserCog, Phone, Trash2, KeyRound, MonitorSmartphone } from "lucide-react";
 import { useTranslation } from 'react-i18next';
 import { kPhone, kAlpha, kGSTIN } from "@/lib/fieldRules";
 import { RecaptchaVerifier, signInWithPhoneNumber } from "firebase/auth";
@@ -72,6 +73,8 @@ export default function SettingsPage() {
   const [hrSettings, setHrSettings] = useState({ ...HR_DEFAULTS });
   const [members, setMembers] = useState<Member[]>([]);
   const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
+  // Signed-in devices of one team member (3-device limit) — Owner/Admin only.
+  const [devicesFor, setDevicesFor] = useState<Member | null>(null);
   const [showAddEmployee, setShowAddEmployee] = useState(false);
   const [empForm, setEmpForm] = useState({ name: "", jobRole: "STAFF", description: "", email: "", password: "", confirmPassword: "", phone: "", modules: [] as string[] });
   const [addingEmployee, setAddingEmployee] = useState(false);
@@ -371,6 +374,12 @@ export default function SettingsPage() {
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <span style={{ fontSize: 11, padding: "3px 8px", borderRadius: 5, background: "#6366f120", color: "#818cf8", fontWeight: 600 }}>{m.role}</span>
+                {(m.role !== "OWNER" || activeOrg?.role === "OWNER") && (
+                  <button onClick={() => setDevicesFor(m)} title="Signed-in devices (max 3 per login)"
+                    style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)", padding: 4, display: "flex" }}>
+                    <MonitorSmartphone size={14} />
+                  </button>
+                )}
                 {m.role !== "OWNER" && m.id !== user?.id && (
                   <button onClick={() => { setResetPasswordMember(m); setResetPasswordForm({ password: "", confirmPassword: "" }); setResetPasswordError(""); }}
                     title="Reset password"
@@ -390,6 +399,8 @@ export default function SettingsPage() {
           ))}
         </div>
       )}
+
+      {devicesFor && <MemberDevicesModal member={devicesFor} onClose={() => setDevicesFor(null)} />}
 
       {/* ── ADD EMPLOYEE MODAL ── */}
       {showAddEmployee && (
@@ -631,6 +642,62 @@ export default function SettingsPage() {
 // ── Link & verify a phone number — prerequisite for "Login with Phone OTP"
 // on the sign-in page. Reuses the same Firebase RecaptchaVerifier +
 // signInWithPhoneNumber flow LoginPage.tsx already uses for phone 2FA.
+// ── A team member's signed-in devices ─────────────────────────
+// One login works on at most 3 devices at a time; when someone is blocked on
+// a 4th (or left a session open on a shared PC), the owner/admin signs one
+// out here.
+interface DeviceRow { id: string; browser: string | null; os: string | null; device: string | null; ipAddress: string | null; lastActiveAt: string; createdAt: string; isCurrent?: boolean }
+function MemberDevicesModal({ member, onClose }: { member: Member; onClose: () => void }) {
+  const [rows, setRows] = useState<DeviceRow[] | null>(null);
+  const [limit, setLimit] = useState(3);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = () => {
+    api.get(`/organizations/current/members/${member.id}/devices`)
+      .then(r => { setRows(r.data.data.sessions ?? []); setLimit(r.data.data.limit ?? 3); setErr(""); })
+      .catch(e => { setRows([]); setErr(getApiError(e) || "Could not load devices."); });
+  };
+  useEffect(load, [member.id]);
+  const signOut = async (id: string) => {
+    setBusy(id);
+    try { await api.delete(`/organizations/current/members/${member.id}/devices/${id}`); load(); }
+    catch (e) { setErr(getApiError(e) || "Could not sign out that device."); }
+    setBusy(null);
+  };
+  const when = (d: string) => new Date(d).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60 }} onClick={e => e.target === e.currentTarget && onClose()}>
+      <div style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 14, padding: 20, width: "min(520px, 94vw)", maxHeight: "85vh", overflowY: "auto" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: "var(--text-primary)" }}>Devices — {member.name}</h3>
+          <button onClick={onClose} style={{ background: "none", border: "none", color: "var(--text-ghost)", cursor: "pointer" }}><X size={18} /></button>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-ghost)", marginBottom: 14 }}>
+          {rows ? `${rows.length} of ${limit} devices in use.` : "Loading…"} A login can be signed in on at most {limit} devices at a time; signing one out frees a slot straight away.
+        </div>
+        {err && <div style={{ background: "#ef444415", border: "1px solid #ef444430", borderRadius: 8, padding: "8px 12px", color: "#f87171", fontSize: 12.5, marginBottom: 12 }}>{err}</div>}
+        {rows && rows.length === 0 && !err && <div style={{ fontSize: 13, color: "var(--text-ghost)", padding: "12px 0" }}>Not signed in on any device.</div>}
+        {rows?.map(d => (
+          <div key={d.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 12px", border: "1px solid var(--border)", borderRadius: 10, marginBottom: 8 }}>
+            <MonitorSmartphone size={16} style={{ color: "var(--text-ghost)", flexShrink: 0 }} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
+                {d.browser || "Unknown browser"} on {d.os || "Unknown OS"}{d.device === "Phone" ? " (phone)" : ""}
+                {d.isCurrent && <span style={{ marginLeft: 6, fontSize: 10, color: "#818cf8" }}>this device</span>}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-ghost)" }}>Last used {when(d.lastActiveAt)} · signed in {when(d.createdAt)}{d.ipAddress ? ` · ${d.ipAddress}` : ""}</div>
+            </div>
+            <button onClick={() => signOut(d.id)} disabled={busy === d.id}
+              style={{ padding: "5px 12px", borderRadius: 7, fontSize: 12, cursor: "pointer", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.25)", color: "#ef4444" }}>
+              {busy === d.id ? "…" : "Sign out"}
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function PhoneLinkSettings() {
   const [phoneNumber, setPhoneNumber]   = useState(""); // E.164, e.g. +91XXXXXXXXXX
   const [linkedPhone, setLinkedPhone]   = useState<string | null>(null);

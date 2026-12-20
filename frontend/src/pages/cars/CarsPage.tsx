@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useSyncExternalStore } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Plus, Search, X, Upload, Download, Phone, Mail, Car, ShieldAlert,
@@ -23,6 +23,55 @@ const S = {
   card: { background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 12, padding: 16 } as React.CSSProperties,
   label: { display: "block", fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase" as const, letterSpacing: "0.05em", marginBottom: 5 },
 };
+
+// Cars popups (Shreya Cars change list #11): a light backdrop so the page
+// behind stays readable, and the window can be dragged aside by its title
+// row (or any blank part of its frame) to see what's underneath. Plain DOM
+// transform on the panel — React never sets `transform` on these panels, so
+// a re-render doesn't snap it back. Mouse only; phones keep the fixed layout.
+const MODAL_BACKDROP = "rgba(0,0,0,0.25)";
+const DRAG_IGNORE = "button, a, input, select, textarea, label, [role=button], [contenteditable], [data-no-drag]";
+function startModalDrag(e: React.MouseEvent<HTMLDivElement>) {
+  if (e.button !== 0) return;
+  const panel = e.currentTarget.firstElementChild as HTMLElement | null;
+  const target = e.target as HTMLElement;
+  if (!panel || !panel.contains(target) || target.closest(DRAG_IGNORE)) return;
+  // A press on the panel's own scrollbar is a scroll, not a drag.
+  if (target === panel && (e.nativeEvent.offsetX >= panel.clientWidth || e.nativeEvent.offsetY >= panel.clientHeight)) return;
+  // The panel's own frame, or the direct child row that holds its title.
+  let row: HTMLElement | null = target;
+  while (row && row.parentElement !== panel) row = row.parentElement;
+  if (target !== panel && !row?.querySelector("h3")) return;
+  e.preventDefault();
+  const [baseX, baseY] = [Number(panel.dataset.dx ?? 0), Number(panel.dataset.dy ?? 0)];
+  const start = { x: e.clientX, y: e.clientY };
+  const rect = panel.getBoundingClientRect();
+  const move = (ev: MouseEvent) => {
+    // Keep at least 80px of the panel (and its title row) on screen.
+    const minX = baseX - (rect.right - 80), maxX = baseX + (window.innerWidth - rect.left - 80);
+    const minY = baseY - rect.top, maxY = baseY + (window.innerHeight - rect.top - 60);
+    const dx = Math.min(maxX, Math.max(minX, baseX + ev.clientX - start.x));
+    const dy = Math.min(maxY, Math.max(minY, baseY + ev.clientY - start.y));
+    panel.dataset.dx = String(dx);
+    panel.dataset.dy = String(dy);
+    panel.style.transform = `translate(${dx}px, ${dy}px)`;
+  };
+  const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); document.body.style.userSelect = ""; };
+  document.body.style.userSelect = "none";
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+}
+// A popup's error message, scrolled into view when it appears. Long forms
+// (Add Lead) are scrolled to the Save button when it's pressed, so an error
+// printed at the top used to go unseen — it looked like Save did nothing
+// and the window "wouldn't close" (Shreya Cars #3).
+function ErrBox({ msg }: { msg: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [msg]);
+  return <div ref={ref} style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171", whiteSpace: "pre-line" }}>{msg}</div>;
+}
+// Move cursor on the title rows, so it's discoverable.
+const MODAL_DRAG_CSS = `@media (pointer: fine) { .car-modal > div > div:has(> h3) { cursor: move; } }`;
 
 const LEAD_STATUS: Record<string, { label: string; color: string; bg: string }> = {
   NEW:            { label: "New",            color: "#818cf8", bg: "#1e1b4b" },
@@ -292,22 +341,39 @@ function dueLabel(dateStr?: string): { text: string; color: string; group: "over
 // ═══════════════════════════════════════════════════════════════
 const CATALOG_OTHER = "__OTHER__";
 
-function CatalogSelect({ value, onChange, options, placeholder = "Select…", disabled }: {
+// Next Follow-up quick picks (Shreya Cars #9).
+const FOLLOW_UP_QUICK: [string, number][] = [["Today", 0], ["Tomorrow", 1], ["In 3 days", 3], ["In a week", 7]];
+function ymdInDays(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return localYmd(d);
+}
+
+function CatalogSelect({ value, onChange, options, placeholder = "Select…", disabled, onCustomAdded }: {
   value: string; onChange: (v: string) => void; options: readonly string[]; placeholder?: string; disabled?: boolean;
+  // A typed (not listed) value, once the box is left — to remember it for next time.
+  onCustomAdded?: (v: string) => void;
 }) {
-  const isCustom = value === CATALOG_OTHER || (value !== "" && !options.includes(value));
+  // Saved values are in capitals ("HYUNDAI"): match the list ignoring case.
+  const match = value && value !== CATALOG_OTHER ? options.find(o => o.toLowerCase() === value.toLowerCase()) : undefined;
+  const isCustom = value === CATALOG_OTHER || (value !== "" && !match);
   if (isCustom) {
     return (
       <div className="flex gap-1">
         <input style={{ ...S.inp, width: "100%" }} placeholder="Type manually…" autoFocus={value === CATALOG_OTHER}
-          value={value === CATALOG_OTHER ? "" : value} onChange={e => onChange(e.target.value)} />
+          value={value === CATALOG_OTHER ? "" : value} onChange={e => onChange(e.target.value)}
+          onBlur={() => {
+            // Never save the "Other" placeholder itself as a make/model.
+            if (value === CATALOG_OTHER) onChange("");
+            else if (value.trim()) onCustomAdded?.(value.trim());
+          }} />
         <button type="button" onClick={() => onChange("")} title="Back to list"
           style={{ ...S.ghost, padding: "0 9px", fontSize: 13 }}>↩</button>
       </div>
     );
   }
   return (
-    <select style={{ ...S.inp, width: "100%" }} disabled={disabled} value={value}
+    <select style={{ ...S.inp, width: "100%" }} disabled={disabled} value={match ?? value}
       onChange={e => onChange(e.target.value)}>
       <option value="">{placeholder}</option>
       {options.map(o => <option key={o} value={o}>{o}</option>)}
@@ -322,37 +388,55 @@ function CatalogSelect({ value, onChange, options, placeholder = "Select…", di
 // transmission, both already free-text columns), parsed back into a list of
 // checkboxes on render. Always includes a free-text "Other" add so an
 // uncatalogued fuel/transmission type isn't blocked either.
-function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…" }: {
+function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…", onCustomAdded }: {
   value: string; onChange: (v: string) => void; options: readonly string[]; placeholder?: string;
+  // Called with a typed (not listed) entry once it's added — to remember it.
+  onCustomAdded?: (v: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [customText, setCustomText] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
   const selected = value ? value.split(",").map(s => s.trim()).filter(Boolean) : [];
+  // Saved values are in capitals ("MARUTI SUZUKI"): compare ignoring case, so
+  // a saved make ticks its list entry instead of showing up twice.
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const has = (list: readonly string[], v: string) => list.some(x => same(x, v));
+
+  // Typed text in "Other…" used to be dropped unless Add / Enter was pressed
+  // (Shreya Cars #12: "make/model/variant added manually is not saved").
+  // Now it's added when the box is left or the list closes, whichever comes
+  // first. A ref keeps the outside-click handler on the latest values.
+  const latest = useRef({ customText, selected, onChange, onCustomAdded, options });
+  useLayoutEffect(() => { latest.current = { customText, selected, onChange, onCustomAdded, options }; });
+  function addCustom() {
+    const { customText: raw, selected: sel, onChange: change, onCustomAdded: added, options: opts } = latest.current;
+    const t = raw.trim();
+    latest.current.customText = "";
+    setCustomText("");
+    if (!t || has(sel, t)) return;
+    const listed = opts.find(o => same(o, t));
+    change([...sel, listed ?? t].join(", "));
+    if (!listed) added?.(t);
+  }
 
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) setOpen(false);
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) { addCustom(); setOpen(false); }
     };
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- addCustom only reads `latest`
   }, [open]);
 
   function toggle(opt: string) {
-    const next = selected.includes(opt) ? selected.filter(s => s !== opt) : [...selected, opt];
+    const next = has(selected, opt) ? selected.filter(s => !same(s, opt)) : [...selected, opt];
     onChange(next.join(", "));
-  }
-  function addCustom() {
-    const t = customText.trim();
-    if (!t || selected.includes(t)) { setCustomText(""); return; }
-    onChange([...selected, t].join(", "));
-    setCustomText("");
   }
 
   return (
     <div ref={containerRef} style={{ position: "relative" }}>
-      <button type="button" onClick={() => setOpen(o => !o)}
+      <button type="button" onClick={() => { if (open) addCustom(); setOpen(o => !o); }}
         style={{ ...S.inp, width: "100%", textAlign: "left", display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer", gap: 6 }}>
         <span style={{ color: selected.length ? "var(--text-primary)" : "var(--text-ghost)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {selected.length ? selected.join(", ") : placeholder}
@@ -367,11 +451,11 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
         }}>
           {options.map(o => (
             <label key={o} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
-              <input type="checkbox" checked={selected.includes(o)} onChange={() => toggle(o)} />
+              <input type="checkbox" checked={has(selected, o)} onChange={() => toggle(o)} />
               {o}
             </label>
           ))}
-          {selected.filter(s => !options.includes(s)).map(custom => (
+          {selected.filter(s => !has(options, s)).map(custom => (
             <label key={custom} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
               <input type="checkbox" checked onChange={() => toggle(custom)} />
               {custom} <span style={{ color: "var(--text-ghost)", fontSize: 10 }}>(custom)</span>
@@ -380,7 +464,8 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
           <div style={{ display: "flex", gap: 4, marginTop: 4, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
             <input value={customText} onChange={e => setCustomText(e.target.value)}
               onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addCustom(); } }}
-              placeholder="Other…" style={{ ...S.inp, flex: 1, fontSize: 11, padding: "5px 8px" }} />
+              onBlur={addCustom}
+              placeholder="Other… (type, then Add)" style={{ ...S.inp, flex: 1, fontSize: 11, padding: "5px 8px" }} />
             <button type="button" onClick={addCustom} style={{ ...S.ghost, padding: "0 8px", fontSize: 11 }}>Add</button>
           </div>
         </div>
@@ -389,39 +474,96 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
   );
 }
 
+// ═══════════════════════════════════════════════════════════════
+// The org's own makes / models / variants — anything typed in by hand is
+// remembered (Organization.carsCustomCatalog) and offered in the lists from
+// then on, for everyone in the org (Shreya Cars #12). Loaded once per org
+// and shared by every form on the page.
+// ═══════════════════════════════════════════════════════════════
+type CustomCatalog = { makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]> };
+const EMPTY_CATALOG: CustomCatalog = { makes: [], models: {}, variants: {} };
+const ANY_PARENT = "*";
+const customCatalogStore = {
+  orgId: "" as string, data: EMPTY_CATALOG, loading: null as Promise<void> | null,
+  listeners: new Set<() => void>(),
+  set(c: CustomCatalog) { this.data = c; this.listeners.forEach(l => l()); },
+  subscribe(l: () => void) { customCatalogStore.listeners.add(l); return () => { customCatalogStore.listeners.delete(l); }; },
+  snapshot() { return customCatalogStore.data; },
+};
+function useCustomCatalog(): CustomCatalog {
+  const orgId = useAuthStore(st => st.activeOrg?.id ?? "");
+  const data = useSyncExternalStore(customCatalogStore.subscribe, customCatalogStore.snapshot);
+  useEffect(() => {
+    const store = customCatalogStore;
+    if (store.orgId !== orgId) { store.orgId = orgId; store.loading = null; store.set(EMPTY_CATALOG); }
+    if (!store.loading) {
+      store.loading = api.get("/cars/custom-catalog")
+        .then(r => { if (store.orgId === orgId) store.set({ ...EMPTY_CATALOG, ...(r.data.data ?? {}) }); })
+        .catch(() => { store.loading = null; });
+    }
+  }, [orgId]);
+  return customCatalogStore.orgId === orgId ? data : EMPTY_CATALOG;
+}
+function rememberCustom(kind: "make" | "model" | "variant", value: string, parent?: string) {
+  const v = value.trim();
+  if (!v || v === CATALOG_OTHER) return;
+  api.post("/cars/custom-catalog", { kind, value: v, ...(parent ? { parent } : {}) })
+    .then(r => customCatalogStore.set({ ...EMPTY_CATALOG, ...(r.data.data ?? {}) }))
+    .catch(() => {});
+}
+// Built-in list + the org's own entries, without case-only duplicates.
+function mergeOptions(base: readonly string[], extra: readonly string[]): string[] {
+  const out = [...base];
+  for (const e of extra) if (!out.some(o => o.toLowerCase() === e.toLowerCase())) out.push(e);
+  return out;
+}
+const customModelsFor = (c: CustomCatalog, makes: string[]) =>
+  [...makes.flatMap(m => c.models[m.toUpperCase()] ?? []), ...(c.models[ANY_PARENT] ?? [])];
+const customVariantsFor = (c: CustomCatalog, models: string[]) =>
+  [...models.flatMap(m => c.variants[m.toUpperCase()] ?? []), ...(c.variants[ANY_PARENT] ?? [])];
+// A typed model is filed under its make when exactly one is picked.
+const singleParent = (list: string[]) => (list.length === 1 ? list[0] : undefined);
+
 // Cascading Make -> Model -> Variant. Changing Make clears Model+Variant;
 // changing Model clears Variant — never leaves a stale combination selected.
 function MakeModelVariantFields({ make, model, variant, required = true, onChange }: {
   make: string; model: string; variant: string; required?: boolean;
   onChange: (next: { make: string; model: string; variant: string }) => void;
 }) {
-  const models = modelsForMake(make);
-  const variants = variantsForModel(make, model);
+  const custom = useCustomCatalog();
+  const makes = mergeOptions(VEHICLE_MAKES, custom.makes);
+  const models = mergeOptions(modelsForMake(make), make ? customModelsFor(custom, [make]) : []);
+  const variants = mergeOptions(variantsForModel(make, model), model ? customVariantsFor(custom, [model]) : []);
   return (
     <>
       <div>
         <label style={S.label}>Make{required && " *"}</label>
-        <CatalogSelect value={make} options={VEHICLE_MAKES} placeholder="Select make…"
-          onChange={v => onChange({ make: v, model: "", variant: "" })} />
+        <CatalogSelect value={make} options={makes} placeholder="Select make…"
+          onChange={v => onChange({ make: v, model: "", variant: "" })}
+          onCustomAdded={v => rememberCustom("make", v)} />
       </div>
       <div>
         <label style={S.label}>Model{required && " *"}</label>
         {models.length > 0 ? (
           <CatalogSelect value={model} options={models} placeholder="Select model…"
-            onChange={v => onChange({ make, model: v, variant: "" })} />
+            onChange={v => onChange({ make, model: v, variant: "" })}
+            onCustomAdded={v => rememberCustom("model", v, make || undefined)} />
         ) : (
           <input style={{ ...S.inp, width: "100%" }} placeholder="Type model…" value={model}
-            onChange={e => onChange({ make, model: e.target.value, variant: "" })} />
+            onChange={e => onChange({ make, model: e.target.value, variant: "" })}
+            onBlur={() => rememberCustom("model", model, make || undefined)} />
         )}
       </div>
       <div>
         <label style={S.label}>Variant</label>
         {variants.length > 0 ? (
           <CatalogSelect value={variant} options={variants} placeholder="Select variant…"
-            onChange={v => onChange({ make, model, variant: v })} />
+            onChange={v => onChange({ make, model, variant: v })}
+            onCustomAdded={v => rememberCustom("variant", v, model || undefined)} />
         ) : (
           <input style={{ ...S.inp, width: "100%" }} placeholder="Type variant…" value={variant}
-            onChange={e => onChange({ make, model, variant: e.target.value })} />
+            onChange={e => onChange({ make, model, variant: e.target.value })}
+            onBlur={() => rememberCustom("variant", variant, model || undefined)} />
         )}
       </div>
     </>
@@ -669,6 +811,9 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
     bookingDone: lead?.bookingDone ?? false,
     assignedToId: lead?.assignedToId ?? seedValues?.assignedToId ?? "", assignedToLabel: lead?.assignedToLabel ?? seedValues?.assignedToLabel ?? "",
     nextFollowUpDate: lead?.nextFollowUpDate ? lead.nextFollowUpDate.slice(0, 10) : "",
+    // Enquiry date = createdAt. Defaults to today; backdate it for a walk-in
+    // or call punched later (Shreya Cars #5/#10).
+    enquiryDate: lead?.createdAt ? localYmd(new Date(lead.createdAt)) : localYmd(new Date()),
     location: lead?.location ?? seedValues?.location ?? "",
     // Buyer-only
     preferredYearFrom: lead?.preferredYearFrom?.toString() ?? "", preferredYearTo: lead?.preferredYearTo?.toString() ?? "",
@@ -696,10 +841,16 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
   // string — same no-schema-change pattern already used for Vehicle's
   // fuelType/transmission via MultiCatalogSelect) so one lead can record more
   // than one make/model/fuel combination directly on the primary fields.
+  // Buyer form trimmed to what an enquiry needs (Shreya Cars #8): seller-car
+  // details (Reg Year, Showroom History) and fields that repeated Car Details
+  // are hidden for buyers — unless this lead already has a value in one.
+  const showField = (value: string) => form.leadType !== "BUYER" || (!!lead && !!value);
   const selectedCarMakes = form.interestedMake ? form.interestedMake.split(",").map(s => s.trim()).filter(Boolean) : [];
-  const carModelOptions = Array.from(new Set(selectedCarMakes.flatMap(m => modelsForMake(m))));
+  const customCatalog = useCustomCatalog();
+  const carMakeOptions = mergeOptions(VEHICLE_MAKES, customCatalog.makes);
+  const carModelOptions = mergeOptions(Array.from(new Set(selectedCarMakes.flatMap(m => modelsForMake(m)))), customModelsFor(customCatalog, selectedCarMakes));
   const selectedCarModels = form.interestedModel ? form.interestedModel.split(",").map(s => s.trim()).filter(Boolean) : [];
-  const carVariantOptions = Array.from(new Set(selectedCarMakes.flatMap(mk => selectedCarModels.flatMap(md => variantsForModel(mk, md)))));
+  const carVariantOptions = mergeOptions(Array.from(new Set(selectedCarMakes.flatMap(mk => selectedCarModels.flatMap(md => variantsForModel(mk, md))))), customVariantsFor(customCatalog, selectedCarModels));
   // Used only for the "✓ updated" / unchanged hint next to the Status field
   // now — no longer blocks saving. A notes-only edit (or the dedicated
   // Follow Up flow) is a legitimate save on its own; logging a call no
@@ -820,6 +971,10 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
     if (form.phone.length !== 10) { setErr("Phone number must be exactly 10 digits"); return false; }
     if (!form.source) { setErr("Lead Source is required"); return false; }
     if (form.source === "OTHER" && !form.sourceOther.trim()) { setErr("Please specify the lead source"); return false; }
+    if (!form.enquiryDate) { setErr("Enquiry Date is required"); return false; }
+    if (form.enquiryDate > localYmd(new Date())) { setErr("Enquiry Date can't be in the future"); return false; }
+    // Every new enquiry gets a follow-up date, so none is forgotten (Shreya Cars #9).
+    if (!lead && !form.nextFollowUpDate) { setErr("Next Follow-up Date is required when adding a lead"); return false; }
     if (["CNR", "BUSY", "PRODUCT_NOT_FOUND"].includes(form.leadStage) && !form.nextFollowUpDate) {
       setErr("Set a Next Follow-up Date — required for CNR / Busy / Product Not Found so this lead doesn't go cold."); return false;
     }
@@ -861,7 +1016,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-end" style={{ background: "rgba(0,0,0,0.4)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-end car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{lead ? "Edit Lead" : form.leadType === "SELLER" ? "Add Car Seller Lead" : "Add Car Buyer Lead"}</h3>
@@ -875,7 +1030,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
             </button>
           ))}
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {/* Curated field set — identical for Buyer and Seller, shown first.
               Buyer preferences and imported custom fields follow below it, also
@@ -887,6 +1042,10 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           <div><label style={S.label}>Phone *</label><input style={{ ...S.inp, width: "100%" }} inputMode="numeric" value={form.phone} onChange={e => setForm({ ...form, phone: sanitizeDigits10(e.target.value) })} /></div>
           <div><label style={S.label}>Location</label><input style={{ ...S.inp, width: "100%" }} placeholder="City / area" value={form.location} onChange={e => setForm({ ...form, location: e.target.value })} /></div>
           <div><label style={S.label}>Email</label><input style={{ ...S.inp, width: "100%" }} value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} /></div>
+          <div>
+            <label style={S.label}>Enquiry Date *</label>
+            <input type="date" style={{ ...S.inp, width: "100%" }} max={localYmd(new Date())} value={form.enquiryDate} onChange={e => setForm({ ...form, enquiryDate: e.target.value })} />
+          </div>
 
           <div>
             <label style={S.label}>Lead Source *</label>
@@ -905,18 +1064,18 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           </div>
           <div>
             <label style={S.label}>Make</label>
-            <MultiCatalogSelect value={form.interestedMake} options={VEHICLE_MAKES} placeholder="Select make(s)…"
-              onChange={v => setForm({ ...form, interestedMake: v })} />
+            <MultiCatalogSelect value={form.interestedMake} options={carMakeOptions} placeholder="Select make(s)…"
+              onChange={v => setForm(f => ({ ...f, interestedMake: v }))} onCustomAdded={v => rememberCustom("make", v)} />
           </div>
           <div>
             <label style={S.label}>Model</label>
             <MultiCatalogSelect value={form.interestedModel} options={carModelOptions} placeholder="Select model(s)…"
-              onChange={v => setForm({ ...form, interestedModel: v })} />
+              onChange={v => setForm(f => ({ ...f, interestedModel: v }))} onCustomAdded={v => rememberCustom("model", v, singleParent(selectedCarMakes))} />
           </div>
           <div>
             <label style={S.label}>Variant</label>
             <MultiCatalogSelect value={form.variant} options={carVariantOptions} placeholder="Select variant(s)…"
-              onChange={v => setForm({ ...form, variant: v })} />
+              onChange={v => setForm(f => ({ ...f, variant: v }))} onCustomAdded={v => rememberCustom("variant", v, singleParent(selectedCarModels))} />
           </div>
           <div>
             <label style={S.label}>Fuel Type</label>
@@ -944,6 +1103,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
             // free text, numbers or words both fine (e.g. "2020" or "2019-20").
             <div><label style={S.label}>Mfg Year / Month</label><input style={{ ...S.inp, width: "100%" }} placeholder="e.g. 2020 or 2019-20" value={form.mfgYear} onChange={e => setForm({ ...form, mfgYear: e.target.value })} /></div>
           )}
+          {showField(form.regYear || form.regMonth) && (
           <div>
             <label style={S.label}>Reg Year / Month</label>
             <div className="flex gap-2">
@@ -954,6 +1114,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               </select>
             </div>
           </div>
+          )}
           {form.leadType === "SELLER" && (
             <>
               <div>
@@ -967,6 +1128,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               <div><label style={S.label}>KMs Driven</label><input type="number" style={{ ...S.inp, width: "100%" }} value={form.kms} onChange={e => setForm({ ...form, kms: e.target.value })} /></div>
             </>
           )}
+          {showField(form.showroomHistory) && (
           <div>
             <label style={S.label}>Showroom History</label>
             <select style={{ ...S.inp, width: "100%" }} value={form.showroomHistory} onChange={e => setForm({ ...form, showroomHistory: e.target.value })}>
@@ -974,6 +1136,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               {Object.entries(SHOWROOM_HISTORY_OPTS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
             </select>
           </div>
+          )}
           {form.leadType === "SELLER" && (
             <div>
               <label style={S.label}>HYP (Hypothecation)</label>
@@ -1024,8 +1187,19 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
             )}
           </div>
           <div className="sm:col-span-2">
-            <label style={S.label}>Next Follow-up Date</label>
-            <input type="date" style={{ ...S.inp, width: "100%" }} value={form.nextFollowUpDate} onChange={e => setForm({ ...form, nextFollowUpDate: e.target.value })} />
+            <label style={S.label}>Next Follow-up Date{!lead ? " *" : ""}</label>
+            <div className="flex gap-2 items-center flex-wrap">
+              <input type="date" style={{ ...S.inp, flex: 1, minWidth: 150 }} value={form.nextFollowUpDate} onChange={e => setForm({ ...form, nextFollowUpDate: e.target.value })} />
+              {FOLLOW_UP_QUICK.map(([label, days]) => {
+                const v = ymdInDays(days);
+                return (
+                  <button key={label} type="button" onClick={() => setForm({ ...form, nextFollowUpDate: v })}
+                    style={{ ...S.ghost, padding: "4px 9px", fontSize: 11, ...(form.nextFollowUpDate === v ? { borderColor: "#38bdf8", color: "#38bdf8", background: "rgba(56,189,248,0.12)" } : {}) }}>
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <div className="sm:col-span-2">
             <label style={S.label}>Notes</label>
@@ -1054,14 +1228,20 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           </div>
         </div>
         <div className="flex items-center gap-4 mt-3">
-          <label className="flex items-center gap-2" style={{ fontSize: 12, color: "#4ade80", cursor: "pointer" }}>
-            <input type="checkbox" checked={form.testDriveDone} onChange={e => setForm({ ...form, testDriveDone: e.target.checked })} />
-            Test Drive Done
-          </label>
-          <label className="flex items-center gap-2" style={{ fontSize: 12, color: "#4ade80", cursor: "pointer" }}>
-            <input type="checkbox" checked={form.bookingDone} onChange={e => setForm({ ...form, bookingDone: e.target.checked })} />
-            Booking Done
-          </label>
+          {/* A new enquiry hasn't had a test drive or booking yet (and Lead
+              Stage already tracks both) — only shown once the lead exists. */}
+          {lead && (
+            <>
+              <label className="flex items-center gap-2" style={{ fontSize: 12, color: "#4ade80", cursor: "pointer" }}>
+                <input type="checkbox" checked={form.testDriveDone} onChange={e => setForm({ ...form, testDriveDone: e.target.checked })} />
+                Test Drive Done
+              </label>
+              <label className="flex items-center gap-2" style={{ fontSize: 12, color: "#4ade80", cursor: "pointer" }}>
+                <input type="checkbox" checked={form.bookingDone} onChange={e => setForm({ ...form, bookingDone: e.target.checked })} />
+                Booking Done
+              </label>
+            </>
+          )}
           <label className="flex items-center gap-2" style={{ fontSize: 12, color: "#f87171", cursor: "pointer" }}>
             <input type="checkbox" checked={form.isDoNotCall} onChange={e => setForm({ ...form, isDoNotCall: e.target.checked })} />
             DND
@@ -1100,18 +1280,30 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               <div className="sm:col-span-2" style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
                 Buyer Preferences
               </div>
-              <div><label style={S.label}>Year — From</label><YearSelect value={form.preferredYearFrom} onChange={v => setForm({ ...form, preferredYearFrom: v })} /></div>
-              <div><label style={S.label}>Year — To</label><YearSelect value={form.preferredYearTo} onChange={v => setForm({ ...form, preferredYearTo: v })} /></div>
-              <div>
-                <label style={S.label}>Fuel Preferences</label>
-                <MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel types…"
-                  onChange={v => setForm({ ...form, fuelPreferences: v })} />
-              </div>
-              <div>
-                <label style={S.label}>Transmission Preferences</label>
-                <MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission types…"
-                  onChange={v => setForm({ ...form, transmissionPreferences: v })} />
-              </div>
+              {/* Year From/To and Fuel/Transmission Preferences repeat Mfg Year,
+                  Fuel Type and Transmission in Car Details above — dropped from
+                  the buyer form (Shreya Cars #8); still shown on a lead that
+                  already has them, so no saved data is hidden. */}
+              {showField(form.preferredYearFrom || form.preferredYearTo) && (
+                <>
+                  <div><label style={S.label}>Year — From</label><YearSelect value={form.preferredYearFrom} onChange={v => setForm({ ...form, preferredYearFrom: v })} /></div>
+                  <div><label style={S.label}>Year — To</label><YearSelect value={form.preferredYearTo} onChange={v => setForm({ ...form, preferredYearTo: v })} /></div>
+                </>
+              )}
+              {showField(form.fuelPreferences) && (
+                <div>
+                  <label style={S.label}>Fuel Preferences</label>
+                  <MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel types…"
+                    onChange={v => setForm({ ...form, fuelPreferences: v })} />
+                </div>
+              )}
+              {showField(form.transmissionPreferences) && (
+                <div>
+                  <label style={S.label}>Transmission Preferences</label>
+                  <MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission types…"
+                    onChange={v => setForm({ ...form, transmissionPreferences: v })} />
+                </div>
+              )}
               <div><label style={S.label}>Color Pref.</label><input style={{ ...S.inp, width: "100%" }} value={form.colorPreference} onChange={e => setForm({ ...form, colorPreference: e.target.value })} /></div>
               <div>
                 <label style={S.label}>Local / Any</label>
@@ -1131,8 +1323,9 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
                 <label style={S.label}>Also open to</label>
                 {extraVehicles.map((ev, i) => (
                   <div key={i} className="grid grid-cols-2 gap-2 mb-2">
-                    <CatalogSelect value={ev.make} options={VEHICLE_MAKES} placeholder="Select make…"
-                      onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { make: v, model: "" } : r))} />
+                    <CatalogSelect value={ev.make} options={carMakeOptions} placeholder="Select make…"
+                      onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { make: v, model: "" } : r))}
+                      onCustomAdded={v => rememberCustom("make", v)} />
                     <div className="flex gap-1">
                       {modelsForMake(ev.make).length > 0 ? (
                         <CatalogSelect value={ev.model} options={modelsForMake(ev.make)} placeholder="Select model…"
@@ -1209,7 +1402,8 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               <button onClick={() => setConfirmDelete(true)} style={{ ...S.ghost, color: "#f87171" }}><Trash2 style={{ width: 12, height: 12 }} /> Delete</button>
             )}
           </div>
-          <div className="flex gap-3">
+          <div className="flex gap-3 items-center">
+            {err && <span style={{ fontSize: 11, color: "#f87171", maxWidth: 200, textAlign: "right" }}>{err}</span>}
             <button onClick={onClose} style={S.ghost}>Cancel</button>
             <button onClick={save} disabled={saving} style={S.btn}>{saving ? "Saving…" : lead ? "Save Changes" : "Add Lead"}</button>
           </div>
@@ -1272,13 +1466,13 @@ function BookingModal({ lead, existing, onClose, onSaved }: { lead: CarLead; exi
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-xl mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Booking Details — {lead.name}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-3">
           <div><label style={S.label}>Car Price (₹)</label><input type="number" style={{ ...S.inp, width: "100%" }} value={b.carPrice} onChange={e => setB({ ...b, carPrice: e.target.value })} /></div>
@@ -1348,8 +1542,13 @@ function DeliveryChecklistModal({ lead, existing, onClose, onSaved }: { lead: Ca
     setSaving(true); setErr("");
     try {
       const res = await api.patch(`/cars/leads/${lead.id}/delivery`, d);
-      setDeliveryId(res.data.data.id);
       onSaved(res.data.data);
+      // Save closes the window (Shreya Cars #3/#11) — except the very first
+      // save with "Delivery Note Added" ticked: the file can only be attached
+      // once the checklist exists, so stay open for that one upload.
+      if (!deliveryId && d.deliveryNoteAdded) { setDeliveryId(res.data.data.id); setSaving(false); return; }
+      onClose();
+      return;
     } catch (e) { setErr(getApiError(e)); }
     setSaving(false);
   }
@@ -1362,13 +1561,13 @@ function DeliveryChecklistModal({ lead, existing, onClose, onSaved }: { lead: Ca
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-md mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Delivery Checklist — {lead.name}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <div className="space-y-2 mb-3">
           {steps.map(step => (
@@ -1391,7 +1590,7 @@ function DeliveryChecklistModal({ lead, existing, onClose, onSaved }: { lead: Ca
             <DocumentsPanel entityType="CAR_DELIVERY" entityId={deliveryId} compact />
           </div>
         ) : (
-          <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 10 }}>Save the checklist once to attach the Delivery Note file.</p>
+          <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 10 }}>Tick "Delivery Note Added" and save to attach the Delivery Note file.</p>
         )}
 
         <div className="flex justify-end gap-3 mt-4">
@@ -1437,21 +1636,22 @@ function FollowUpHistoryModal({ title, listUrl, postUrl, currentFollowUpDate, on
     setSaving(true); setErr("");
     try {
       await api.post(postUrl, { note: note.trim(), followUpDate: followUpDate || undefined });
-      setNote("");
-      load();
       onLogged?.(followUpDate || undefined);
+      // Logged — close and go back to the list (Shreya Cars #3/#11).
+      onClose();
+      return;
     } catch (e) { setErr(getApiError(e)); }
     setSaving(false);
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", display: "flex", flexDirection: "column" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Follow-up History — {title}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <div style={{ flexShrink: 0 }}>
           <label style={S.label}>Log this follow-up</label>
@@ -1541,6 +1741,8 @@ const WHATSAPP_MESSAGES: Record<"BUYER" | "SELLER", { key: string; label: string
   ],
 };
 
+const WA_MODE_KEY = "bos-whatsapp-mode";
+
 function WhatsAppChip({ lead, onClick }: { lead: CarLead; onClick: (lead: CarLead) => void }) {
   if (lead.isDoNotCall || !whatsAppNumber(lead.phone)) return null;
   return (
@@ -1569,35 +1771,87 @@ function WhatsAppModal({ lead, onClose, onLogged }: { lead: CarLead; onClose: ()
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
 
-  async function openChat() {
-    if (!number) return;
-    const message = text.trim();
-    // Opened before any await — browsers block a window opened after one.
-    // On a computer every chat reuses the same WhatsApp Web tab instead of
-    // piling up new ones (WhatsApp Web only runs in one tab at a time).
-    const onPhone = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-    const url = onPhone
-      ? `https://wa.me/${number}${message ? `?text=${encodeURIComponent(message)}` : ""}`
-      : `https://web.whatsapp.com/send?phone=${number}${message ? `&text=${encodeURIComponent(message)}` : ""}`;
-    const win = window.open(url, onPhone ? "_blank" : "bos-whatsapp");
-    if (win) win.opener = null;
+  // Where chats open on this computer. WhatsApp Web can't be reused: it
+  // sends a Cross-Origin-Opener-Policy header that detaches the tab from this
+  // page, so every click opened ANOTHER WhatsApp Web tab (Shreya Cars #4).
+  // The installed WhatsApp Desktop app (whatsapp:// link) opens each chat in
+  // the same window, so that's the default on a computer; remembered per
+  // device, with WhatsApp Web as the fallback.
+  const onPhone = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const [mode, setModeState] = useState<"app" | "web">(() => (onPhone || localStorage.getItem(WA_MODE_KEY) === "web") ? "web" : "app");
+  const setMode = (m: "app" | "web") => { setModeState(m); localStorage.setItem(WA_MODE_KEY, m); };
+  // App launch in progress → "launching"; no sign of it after 3s → "missing".
+  const [appState, setAppState] = useState<"idle" | "launching" | "missing">("idle");
+  const logged = useRef(false);
+  const cleanup = useRef<() => void>(() => {});
+  useEffect(() => () => cleanup.current(), []);
 
+  const message = text.trim();
+  const webUrl = onPhone
+    ? `https://wa.me/${number}${message ? `?text=${encodeURIComponent(message)}` : ""}`
+    : `https://web.whatsapp.com/send?phone=${number}${message ? `&text=${encodeURIComponent(message)}` : ""}`;
+  const appUrl = `whatsapp://send?phone=${number}${message ? `&text=${encodeURIComponent(message)}` : ""}`;
+
+  // Saves the message to the lead's follow-up history — once, however many
+  // times the chat is (re)opened from this window.
+  async function logIt(): Promise<boolean> {
+    if (logged.current) return true;
     setSaving(true); setErr("");
     try {
       await api.post(`/cars/leads/${lead.id}/activities`, {
         note: message ? `WhatsApp message:\n${message}` : "Opened WhatsApp chat",
         followUpDate: followUpDate || undefined,
       });
+      logged.current = true;
       onLogged?.();
-      onClose();
+      return true;
     } catch (e) {
       setErr(`WhatsApp opened, but saving this as a follow-up failed: ${getApiError(e)}`);
+      return false;
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
+  }
+
+  async function openWeb() {
+    if (!number) return;
+    cleanup.current();
+    // Opened before any await — browsers block a window opened after one.
+    const win = window.open(webUrl, onPhone ? "_blank" : "bos-whatsapp");
+    if (win) win.opener = null;
+    if (await logIt()) onClose();
+  }
+
+  function openApp() {
+    if (!number) return;
+    cleanup.current();
+    // A link click inside the button press, so the browser hands the
+    // whatsapp:// link to the installed app ("Open WhatsApp?" — tick "Always
+    // allow" once). The page keeps running; nothing navigates away.
+    const a = document.createElement("a");
+    a.href = appUrl;
+    a.rel = "noopener";
+    a.click();
+    setAppState("launching");
+    // The app taking focus blurs this window — that's the signal it opened.
+    const done = () => { cleanup.current(); void logIt().then(ok => { if (ok) onClose(); }); };
+    const onHide = () => { if (document.visibilityState === "hidden") done(); };
+    window.addEventListener("blur", done);
+    document.addEventListener("visibilitychange", onHide);
+    const timer = window.setTimeout(() => setAppState(st => st === "launching" ? "missing" : st), 3000);
+    cleanup.current = () => {
+      window.removeEventListener("blur", done);
+      document.removeEventListener("visibilitychange", onHide);
+      window.clearTimeout(timer);
+    };
+  }
+
+  function openChat() {
+    if (mode === "app") openApp(); else void openWeb();
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold flex items-center gap-2" style={{ color: "var(--text-primary)" }}>
@@ -1605,7 +1859,7 @@ function WhatsAppModal({ lead, onClose, onLogged }: { lead: CarLead; onClose: ()
           </h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <div style={{ fontSize: 12, color: "var(--text-ghost)", marginBottom: 12 }} className="flex items-center gap-1">
           <Phone size={11} /> +{number}
@@ -1628,14 +1882,43 @@ function WhatsAppModal({ lead, onClose, onLogged }: { lead: CarLead; onClose: ()
           <input type="date" style={{ ...S.inp, width: "100%" }} value={followUpDate} onChange={e => setFollowUpDate(e.target.value)} />
         </div>
 
+        {!onPhone && (
+          <div style={{ marginTop: 12 }}>
+            <label style={S.label}>Open chats in (this computer)</label>
+            <div className="flex gap-2">
+              {([["app", "WhatsApp app"], ["web", "WhatsApp Web"]] as const).map(([m, label]) => (
+                <button key={m} onClick={() => { setMode(m); setAppState("idle"); cleanup.current(); }}
+                  style={{ ...S.ghost, padding: "4px 10px", fontSize: 11, ...(mode === m ? { background: "#16a34a", borderColor: "#16a34a", color: "#fff" } : {}) }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {appState === "missing" && (
+          <div style={{ marginTop: 10, padding: "8px 12px", borderRadius: 8, background: "rgba(250,204,21,0.08)", border: "1px solid rgba(250,204,21,0.3)", fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            WhatsApp app didn't open? It may not be installed on this computer — install <a href="https://www.whatsapp.com/download" target="_blank" rel="noreferrer" style={{ color: "#16a34a", fontWeight: 600 }}>WhatsApp Desktop</a> (log in once with the business phone), or use WhatsApp Web.
+            <div className="flex gap-2 mt-2">
+              <button onClick={openApp} style={{ ...S.ghost, padding: "4px 10px", fontSize: 11 }}>Try the app again</button>
+              <button onClick={() => { setMode("web"); void openWeb(); }} style={{ ...S.ghost, padding: "4px 10px", fontSize: 11 }}>Use WhatsApp Web instead</button>
+            </div>
+          </div>
+        )}
+
         <p style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 12, lineHeight: 1.5 }}>
-          Opens this chat in your WhatsApp with the message ready — check it and press send there. On a computer it uses WhatsApp Web: the first time, scan the QR code with the business phone (WhatsApp → Linked devices). The message is saved to this lead's follow-up history.
+          {onPhone
+            ? "Opens this chat in WhatsApp with the message ready — check it and press send there."
+            : mode === "app"
+              ? "Opens this chat in the WhatsApp app on this computer, in the same window every time, with the message ready — check it and press send there. The first time, the browser asks to open WhatsApp: tick \"Always allow\"."
+              : "Opens this chat in WhatsApp Web with the message ready. WhatsApp Web opens a new tab each time — close the old one, or switch to the WhatsApp app above to keep one window."}
+          {" "}The message is saved to this lead's follow-up history.
         </p>
 
         <div className="flex justify-end gap-2 mt-4">
           <button onClick={onClose} style={S.ghost}>Cancel</button>
-          <button onClick={() => void openChat()} disabled={saving || !number} style={{ ...S.btn, background: "#16a34a" }}>
-            <MessageCircle size={12} /> {saving ? "Saving…" : "Open WhatsApp"}
+          <button onClick={openChat} disabled={saving || !number || appState === "launching"} style={{ ...S.btn, background: "#16a34a" }}>
+            <MessageCircle size={12} /> {saving ? "Saving…" : appState === "launching" ? "Opening…" : "Open WhatsApp"}
           </button>
         </div>
       </div>
@@ -1786,7 +2069,7 @@ function ImportModal({ leadType, onClose, onImported }: { leadType: "BUYER" | "S
   const canImport = !!fileRows?.length || !!csvText.trim();
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Import {leadType === "SELLER" ? "Seller " : "Buyer "}Leads (CSV)</h3>
@@ -1932,7 +2215,7 @@ function VehicleImportModal({ onClose, onImported }: { onClose: () => void; onIm
   const canImport = !!fileRows?.length || !!csvText.trim();
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Import Vehicles & Insurance (CSV)</h3>
@@ -2033,13 +2316,13 @@ function ConvertModal({ lead, onClose, onConverted }: { lead: CarLead; onClose: 
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-xl mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Convert to Sale — {lead.name}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <p style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", margin: "0 0 8px" }}>Vehicle Sold</p>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
@@ -2106,13 +2389,13 @@ function InsuranceModal({ vehicle, existing, onClose, onSaved }: { vehicle: Vehi
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-end" style={{ background: "rgba(0,0,0,0.4)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-end car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-md mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{existing ? "Edit" : "Add"} Insurance — {vehicle.make} {vehicle.model}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
         <InsuranceFields value={ins} onChange={setIns} />
         <div className="flex justify-end gap-3 mt-4">
           <button onClick={onClose} style={S.ghost}>Cancel</button>
@@ -2164,10 +2447,12 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
     setAssigneeLabels(r.data.data ?? []);
   }
 
+  const customCatalog = useCustomCatalog();
+  const makeOptions = mergeOptions(VEHICLE_MAKES, customCatalog.makes);
   const selectedMakes = form.interestedMake ? form.interestedMake.split(",").map(s => s.trim()).filter(Boolean) : [];
-  const modelOptions = Array.from(new Set(selectedMakes.flatMap(m => modelsForMake(m))));
+  const modelOptions = mergeOptions(Array.from(new Set(selectedMakes.flatMap(m => modelsForMake(m)))), customModelsFor(customCatalog, selectedMakes));
   const selectedModels = form.interestedModel ? form.interestedModel.split(",").map(s => s.trim()).filter(Boolean) : [];
-  const variantOptions = Array.from(new Set(selectedMakes.flatMap(mk => selectedModels.flatMap(md => variantsForModel(mk, md)))));
+  const variantOptions = mergeOptions(Array.from(new Set(selectedMakes.flatMap(mk => selectedModels.flatMap(md => variantsForModel(mk, md))))), customVariantsFor(customCatalog, selectedModels));
 
   // Share-with-other-dealers copy — deliberately leaves out name, phone and
   // budget (what you'd ask another dealer to help find, without handing
@@ -2212,13 +2497,13 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-end" style={{ background: "rgba(0,0,0,0.4)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-end car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{lead ? "Edit Pre-order" : "Add Pre-order"}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="sm:col-span-2"><label style={S.label}>Name *</label><input style={{ ...S.inp, width: "100%" }} value={form.name} onChange={e => setForm({ ...form, name: sanitizeAlpha(e.target.value) })} /></div>
           <div><label style={S.label}>Phone *</label><input style={{ ...S.inp, width: "100%" }} inputMode="numeric" value={form.phone} onChange={e => setForm({ ...form, phone: sanitizeDigits10(e.target.value) })} /></div>
@@ -2228,9 +2513,9 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
           <div className="sm:col-span-2" style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", marginTop: 4, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
             Vehicle Wanted
           </div>
-          <div><label style={S.label}>Make</label><MultiCatalogSelect value={form.interestedMake} options={VEHICLE_MAKES} placeholder="Select make(s)…" onChange={v => setForm({ ...form, interestedMake: v })} /></div>
-          <div><label style={S.label}>Model</label><MultiCatalogSelect value={form.interestedModel} options={modelOptions} placeholder="Select model(s)…" onChange={v => setForm({ ...form, interestedModel: v })} /></div>
-          <div><label style={S.label}>Variant</label><MultiCatalogSelect value={form.variant} options={variantOptions} placeholder="Select variant(s)…" onChange={v => setForm({ ...form, variant: v })} /></div>
+          <div><label style={S.label}>Make</label><MultiCatalogSelect value={form.interestedMake} options={makeOptions} placeholder="Select make(s)…" onChange={v => setForm(f => ({ ...f, interestedMake: v }))} onCustomAdded={v => rememberCustom("make", v)} /></div>
+          <div><label style={S.label}>Model</label><MultiCatalogSelect value={form.interestedModel} options={modelOptions} placeholder="Select model(s)…" onChange={v => setForm(f => ({ ...f, interestedModel: v }))} onCustomAdded={v => rememberCustom("model", v, singleParent(selectedMakes))} /></div>
+          <div><label style={S.label}>Variant</label><MultiCatalogSelect value={form.variant} options={variantOptions} placeholder="Select variant(s)…" onChange={v => setForm(f => ({ ...f, variant: v }))} onCustomAdded={v => rememberCustom("variant", v, singleParent(selectedModels))} /></div>
           <div><label style={S.label}>Fuel Type</label><MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={v => setForm({ ...form, fuelPreferences: v })} /></div>
           <div><label style={S.label}>Transmission</label><MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={v => setForm({ ...form, transmissionPreferences: v })} /></div>
           <div><label style={S.label}>Color Preference</label><input style={{ ...S.inp, width: "100%" }} value={form.colorPreference} onChange={e => setForm({ ...form, colorPreference: e.target.value })} /></div>
@@ -2358,13 +2643,13 @@ function AddVehicleModal({ employees, lead, vehicle, onClose, onSaved }: { emplo
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-end" style={{ background: "rgba(0,0,0,0.4)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-end car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-xl mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{vehicle ? `Edit Vehicle — ${vehicle.make} ${vehicle.model}` : lead ? `Buy Car — from ${lead.name}` : "Add Vehicle — Bought a Car"}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <p style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", margin: "0 0 8px" }}>Vehicle Details</p>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
@@ -2480,7 +2765,7 @@ function VehicleDetailModal({ vehicle, onClose, onEdit, onEditInsurance, onSaveN
     </div>
   );
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         {actionError && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{actionError}</div>}
         <div className="flex items-center justify-between mb-1">
@@ -2627,13 +2912,13 @@ function MarkSoldModal({ vehicle, onClose, onSold }: { vehicle: Vehicle; onClose
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-lg mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Mark as Sold — {vehicle.make} {vehicle.model}</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         <div className="grid grid-cols-2 gap-3 mb-3">
           <div className="col-span-2"><label style={S.label}>Customer Name *</label><input style={{ ...S.inp, width: "100%" }} value={form.ownerName} onChange={e => setForm({ ...form, ownerName: sanitizeAlpha(e.target.value) })} /></div>
@@ -2752,13 +3037,13 @@ function HistoricalStatsModal({ onClose, onImported }: { onClose: () => void; on
   const sample = `MONTH\tInsta\tRS\tDS\tCTE\tMETA\tSEO\tREF\tH\tW\tC\tNOT INT\tTD DONE\tHOT\tWARM\tCOLD\tTTL/ENQ\tINSTA\tRS\tDS\tCTE\tMETA\tSEO\tREF\tLOST\t%-SALES\nMay-25\t146\t4\t0\t207`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.75)" }}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center car-modal" style={{ background: MODAL_BACKDROP }} onMouseDown={startModalDrag}>
       <div className="rounded-2xl p-5 w-full max-w-3xl mx-4" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", maxHeight: "90vh", overflowY: "auto" }}>
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>Import Historical Monthly Data</h3>
           <button onClick={onClose} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-ghost)" }}><X style={{ width: 16, height: 16 }} /></button>
         </div>
-        {err && <div style={{ marginBottom: 12, padding: "8px 12px", background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.25)", borderRadius: 8, fontSize: 12, color: "#f87171" }}>{err}</div>}
+        {err && <ErrBox msg={err} />}
 
         {result ? (
           <div className="space-y-3">
@@ -2935,6 +3220,24 @@ function fmtDay(v?: string | null): string {
   const d = new Date(v);
   if (isNaN(d.getTime())) return "";
   return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+// "Enquiry 20 Dec 2026, 3:42 pm" on lead cards (Shreya Cars #5/#10). The
+// enquiry date is createdAt. Backdated and imported enquiries carry a
+// placeholder time (whole minute: midnight UTC from a sheet, noon IST from
+// the form), so those show the date only — a real punch has seconds.
+function fmtEnquiry(v?: string | null): string {
+  if (!v) return "";
+  const d = new Date(v);
+  if (isNaN(d.getTime())) return "";
+  const date = d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+  const placeholderTime = d.getUTCSeconds() === 0 && d.getUTCMilliseconds() === 0;
+  return placeholderTime ? date : `${date}, ${d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`;
+}
+function EnquiryLine({ at, style }: { at?: string; style?: React.CSSProperties }) {
+  const text = fmtEnquiry(at);
+  if (!text) return null;
+  return <div className="flex items-center gap-1" style={{ fontSize: 11, color: "var(--text-ghost)", ...style }} title="Enquiry date — when this lead was punched"><Clock size={10} /> Enquiry: {text}</div>;
 }
 
 function slugify(s: string): string {
@@ -3616,6 +3919,7 @@ export default function CarsPage() {
 
   return (
     <div className="p-4">
+      <style>{MODAL_DRAG_CSS}</style>
       {/* Header */}
       <div className="flex items-center justify-between mb-4 flex-wrap gap-3">
         <div>
@@ -3679,7 +3983,8 @@ export default function CarsPage() {
               const catTab = tab === "sellerleads" ? "sellerleads" : "leads";
               const byStatusClick = (s: string) => () => { setTab(catTab); setStatusFilter(s); setNotContactedFilter(false); setContactedFilter(false); setNotContactedSince(""); };
               return [
-                { label: `${catLabel} Leads`, value: cat?.total ?? 0, color: "#818cf8", onClick: byStatusClick("") },
+                // The total counts every rating, so clicking it lists Lost too.
+                { label: `${catLabel} Leads`, value: cat?.total ?? 0, color: "#818cf8", onClick: byStatusClick("ALL") },
                 // One tile per status, so every bucket — not just Hot/Urgent —
                 // is visible at a glance. Includes CONVERTED (set by Convert to
                 // Sale, never picked by hand) so the tiles add up to the total.
@@ -3746,7 +4051,8 @@ export default function CarsPage() {
           else if (val.startsWith("__ORIGIN_")) { setContactedFilter(false); setNotContactedFilter(false); setNotContactedSince(""); setStatusFilter(""); setLeadOriginFilter(val.slice(9, -2)); }
           else { setContactedFilter(false); setNotContactedFilter(false); setNotContactedSince(""); setLeadOriginFilter(""); setStatusFilter(val); }
         }}>
-          <option value="">{tab === "vehicles" ? "All" : "All statuses"}</option>
+          <option value="">{tab === "vehicles" ? "All" : "Open leads (Lost hidden)"}</option>
+          {tab !== "vehicles" && <option value="ALL">All statuses (incl. Lost)</option>}
           {tab !== "vehicles" && LEAD_STATUSES.map(s => <option key={s} value={s}>{LEAD_STATUS[s].label}</option>)}
           {tab === "vehicles" && <option value="__ORIGIN_BUYER__">Buyer</option>}
           {tab === "vehicles" && <option value="__ORIGIN_SELLER__">Seller</option>}
@@ -3875,6 +4181,7 @@ export default function CarsPage() {
                     {[l.interestedMake, l.interestedModel].filter(Boolean).join(" ")}
                   </div>
                 )}
+                <EnquiryLine at={l.createdAt} style={{ marginBottom: 8 }} />
                 <div className="flex items-center gap-2 flex-wrap" style={{ marginBottom: 12 }}>
                   <span style={{ fontSize: 10, padding: "2px 8px", borderRadius: 5, background: st.bg, color: st.color, fontWeight: 700 }}>{st.label}</span>
                   <span style={{ fontSize: 10, padding: "2px 8px", borderRadius: 5, background: stage.bg, color: stage.color, fontWeight: 700 }}>{stage.label}</span>
@@ -3925,6 +4232,7 @@ export default function CarsPage() {
                   </div>
                 )}
                 {l.budgetRangeText && <div style={{ fontSize: 11, color: "var(--text-ghost)", marginBottom: 8 }}>Budget: {l.budgetRangeText}</div>}
+                <EnquiryLine at={l.createdAt} style={{ marginBottom: 8 }} />
                 {l.purchasePlan && (
                   <div style={{ marginBottom: 12 }}>
                     <span style={{ fontSize: 10, padding: "2px 8px", borderRadius: 5, background: "rgba(56,189,248,0.12)", color: "#38bdf8", fontWeight: 700 }}>{PURCHASE_PLANS[l.purchasePlan] || l.purchasePlan}</span>
@@ -4355,6 +4663,7 @@ export default function CarsPage() {
                                 <span style={{ fontSize: 11, fontWeight: 700, color: due.color }}>{due.text}</span>
                               </div>
                               {(l.assignedToLabel || l.assignedTo?.name) && <div style={{ fontSize: 11, color: "var(--text-ghost)", marginTop: 6 }}>Assigned to: <strong style={{ color: "var(--text-secondary)" }}>{l.assignedToLabel || l.assignedTo?.name}</strong></div>}
+                              <EnquiryLine at={l.createdAt} style={{ marginTop: 6 }} />
                               {!!l.linkedLeads?.length && <div style={{ marginTop: 8 }}><LinkedLeadChips lead={l} onOpen={openLeadById} /></div>}
                               <div className="flex items-center gap-2" style={{ marginTop: 8 }}>
                                 <button onClick={() => { setEditLead(l); setShowLeadModal(true); }} style={{ ...S.ghost, flex: 1, justifyContent: "center" }}><Pencil size={11} /> Edit</button>
