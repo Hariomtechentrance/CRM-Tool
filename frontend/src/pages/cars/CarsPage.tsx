@@ -6,7 +6,6 @@ import {
 } from "lucide-react";
 import api from "@/lib/api";
 import { getApiError } from "@/lib/utils";
-import CustomFieldRenderer from "@/components/CustomFieldRenderer";
 import DocumentsPanel from "@/components/DocumentsPanel";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useAuthStore } from "@/stores/authStore";
@@ -1033,8 +1032,9 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
         {err && <ErrBox msg={err} />}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {/* Curated field set — identical for Buyer and Seller, shown first.
-              Buyer preferences and imported custom fields follow below it, also
-              always visible (no "Show more fields" toggle). */}
+              Buyer preferences follow below it, always visible. Imported
+              custom fields are not shown in this form (kept in the database
+              and in Download Leads). */}
           <div className="sm:col-span-2">
             <label style={S.label}>Name *</label>
             <input style={{ ...S.inp, width: "100%" }} value={form.name} onChange={e => setForm({ ...form, name: sanitizeAlpha(e.target.value) })} />
@@ -1273,7 +1273,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           </div>
         )}
 
-        {/* Buyer preferences + imported custom fields: part of the normal form */}
+        {/* Buyer preferences: part of the normal form */}
         <div className="mt-3">
           {form.leadType === "BUYER" && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
@@ -1372,13 +1372,6 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
                 )}
               </div>
             </div>
-          )}
-          {lead && (
-            // Anything a bulk import found on the sheet that isn't one of the
-            // fields above (city, down payment, insurance details, etc.) shows
-            // up here as its own labeled field — imported data isn't silently
-            // buried in the Notes box.
-            <CustomFieldRenderer entity={form.leadType === "SELLER" ? "CAR_SELLER_LEAD" : "CAR_BUYER_LEAD"} entityId={lead.id} />
           )}
         </div>
         {lead && (
