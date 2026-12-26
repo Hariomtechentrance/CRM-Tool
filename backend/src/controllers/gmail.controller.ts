@@ -1,6 +1,6 @@
 import { signOAuthState, verifyOAuthState, primaryFrontendUrl } from "../utils/oauthState";
 import { Request, Response } from "express";
-import { google } from "googleapis";
+import { google } from "../lib/google";
 import { prisma } from "../lib/prisma";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, created, badRequest, notFound, serverError, unauthorized } from "../utils/response";

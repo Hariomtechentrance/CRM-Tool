@@ -1,6 +1,6 @@
 import { signOAuthState, verifyOAuthState, primaryFrontendUrl } from "../utils/oauthState";
 import { Request, Response } from "express";
-import { google } from "googleapis";
+import { google } from "../lib/google";
 import axios from "axios";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";

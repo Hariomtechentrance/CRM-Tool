@@ -20,7 +20,7 @@ import { startSession } from "../lib/deviceSessions";
 import { recordLoginEvent } from "../lib/loginEvents";
 import { modulesNotEnabled, notEnabledMessage } from "./accessControl.controller";
 import { MemberRole, Prisma } from "@prisma/client";
-import { google } from "googleapis";
+import { google } from "../lib/google";
 
 // Modules a self-service org owner can never grant themselves — only the
 // super admin can enable these, either at org-creation time (via the
