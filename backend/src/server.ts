@@ -94,6 +94,8 @@ import carsRoutes from "./routes/cars.routes";
 import tailoringRoutes from "./routes/tailoring.routes";
 import { errorHandler } from "./middleware/errorHandler";
 import { startCronJobs } from "./cron/jobs";
+import { blockedIpGuard, attackSignals, accessDeniedWatch, rateLimitHit } from "./middleware/securityGuard";
+import { startSecurityMonitor } from "./lib/securityMonitor";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -219,6 +221,11 @@ app.use(cors({
   allowedHeaders: ["Content-Type","Authorization","x-organization-id","X-Request-Timestamp","X-Device-Id"],
 }));
 
+// ── Blocked addresses (attack monitor) ───────────────────────
+// After CORS so the browser can read the "blocked" message; before body
+// parsing so a blocked flood costs as little as possible.
+app.use(blockedIpGuard);
+
 // ── Body parsing ─────────────────────────────────────────────
 // 10mb headroom for bulk-import batches (thousands of CSV/XLSX rows as JSON) —
 // the frontend also chunks large imports into smaller requests (see
@@ -242,6 +249,8 @@ app.use(hpp({ whitelist: ["tags", "status", "type", "ids"] }));
 // ── Input sanitization (XSS + NoSQL injection) ────────────────
 // Strips <script> tags, event handlers, javascript: URIs, null bytes
 // and NoSQL operators ($gt, $where, etc.) from ALL incoming data
+app.use(attackSignals);      // scans → 404 + counted; injection attempts counted (see securityMonitor.ts)
+app.use(accessDeniedWatch);  // signed-in users collecting 403s
 app.use(sanitizeInputs);
 
 // ── Content-Type enforcement ──────────────────────────────────
@@ -310,6 +319,7 @@ function credentialKey(req: express.Request): string {
 
 // Strict limit for auth — prevents brute force
 const authLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 20,
   keyGenerator: credentialKey,
@@ -322,6 +332,7 @@ const authLimiter = rateLimit({
 
 // General API limit — generous but stops abuse
 const apiLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 60 * 1000,
   max: 300,
   keyGenerator: userOrIpKey,
@@ -335,6 +346,7 @@ const apiLimiter = rateLimit({
 
 // Chat / AI — prevent runaway LLM spend
 const chatLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 60 * 1000,
   max: 30,
   store: makeRLStore("rl_chat:"),
@@ -349,6 +361,7 @@ const chatLimiter = rateLimit({
 // genuine burst of inbound messages, capped against abuse of the now
 // signature-gated but still publicly reachable URL.
 const whatsappWebhookLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 60 * 1000,
   max: 120,
   store: makeRLStore("rl_wa_webhook:"),
@@ -360,6 +373,7 @@ const whatsappWebhookLimiter = rateLimit({
 
 // Heavy endpoints — PDF/report generation, exports
 const heavyLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 60 * 1000,
   max: 15,
   keyGenerator: userOrIpKey,
@@ -372,6 +386,7 @@ const heavyLimiter = rateLimit({
 
 // Ultra-strict: 5 attempts per 15 min for OTP/2FA and password reset
 const strictLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 5,
   keyGenerator: credentialKey,
@@ -385,6 +400,7 @@ const strictLimiter = rateLimit({
 
 // Public patient portal — 10 lookups per 15 min per IP.
 const portalLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 10,
   keyGenerator: (req) => `ip:${callerIp(req)}`,
@@ -395,6 +411,7 @@ const portalLimiter = rateLimit({
   legacyHeaders: false,
 });
 const portalLimiterLocal = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 20,
   keyGenerator: (req) => `ip:${callerIp(req)}`,
@@ -409,6 +426,7 @@ const portalLimiterLocal = rateLimit({
 // have no external store and therefore always apply (per worker). They are set
 // looser than the Redis limits so they only bite when Redis is actually down.
 const authLimiterLocal = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 40,
   keyGenerator: credentialKey,
@@ -417,6 +435,7 @@ const authLimiterLocal = rateLimit({
   legacyHeaders: false,
 });
 const strictLimiterLocal = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 10,
   keyGenerator: credentialKey,
@@ -429,6 +448,7 @@ const strictLimiterLocal = rateLimit({
 // runaway clients — per user, generous enough for several tabs and devices.
 // (It used to share the 20-per-15-min LOGIN budget, platform-wide.)
 const refreshLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 150,
   keyGenerator: userOrIpKey,
@@ -438,6 +458,7 @@ const refreshLimiter = rateLimit({
 });
 // Backstop across all accounts tried from one address (credential stuffing).
 const loginSourceLimiter = rateLimit({
+  handler: rateLimitHit,
   windowMs: 15 * 60 * 1000,
   max: 200,
   keyGenerator: (req) => `ip:${callerIp(req)}`,
@@ -619,6 +640,7 @@ const server = app.listen(PORT, () => {
   console.log(`  Health       ->  http://localhost:${PORT}/api/health`);
   console.log(`  Env          ->  ${process.env.NODE_ENV || "development"}\n`);
   startCronJobs();
+  startSecurityMonitor();
 });
 
 // ── Graceful shutdown ─────────────────────────────────────────

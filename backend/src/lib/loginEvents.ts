@@ -2,6 +2,7 @@ import { Request } from "express";
 import { prisma } from "./prisma";
 import { lookupIp } from "./geoip";
 import { clientIp, parseUA } from "./deviceSessions";
+import { noteSignal, noteGoodLogin } from "./securityMonitor";
 
 /**
  * Login history (LoginEvent rows) — what the super-admin "Logins & Devices"
@@ -39,6 +40,13 @@ interface LoginEventInput {
 }
 
 export function recordLoginEvent(req: Request | null, e: LoginEventInput): void {
+  // Attack monitor: only for the requester's own attempt (not an admin
+  // acting on someone else's device).
+  if (req && !e.device) {
+    if (e.event === "LOGIN_FAILED") noteSignal(req, "LOGIN_ATTACK", { email: e.email, userId: e.userId, detail: e.detail });
+    else if (e.event === "LOGIN") noteGoodLogin(req);
+    else if (e.event === "SESSION_REPLAYED") noteSignal(req, "STOLEN_SESSION", { email: e.email, userId: e.userId, detail: e.detail });
+  }
   let snap: DeviceSnapshot = e.device ?? {};
   if (!e.device && req) {
     const { browser, os, device } = parseUA((req.headers["user-agent"] as string) || "");

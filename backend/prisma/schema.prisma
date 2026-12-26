@@ -63,7 +63,9 @@ model User {
 model WebPushSubscription {
   id             String   @id @default(cuid())
   userId         String
-  organizationId String
+  // null = a super admin's device for platform alerts (Security page),
+  // not tied to an organisation
+  organizationId String?
   endpoint       String   @unique
   p256dh         String
   auth           String
@@ -2687,6 +2689,81 @@ model LoginEvent {
 
   @@index([userId, createdAt])
   @@index([createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────
+//  SECURITY — attack monitor (super-admin "Security" page)
+//  See src/lib/securityMonitor.ts. Platform-wide, not per org.
+// ─────────────────────────────────────────────────────────────
+
+// One row per attack: the same source address doing the same kind of thing,
+// for as long as it keeps going (a new row after 30 quiet minutes).
+model SecurityIncident {
+  id           String    @id @default(cuid())
+  // IPv4 address, or the /64 network of an IPv6 address
+  ip           String
+  // LOGIN_ATTACK | FLOOD | SCAN | INJECTION | FORGED_REQUEST | ACCESS_PROBING | STOLEN_SESSION
+  kind         String
+  // LOW | MEDIUM | HIGH
+  severity     String    @default("MEDIUM")
+  count        Int       @default(1)
+  firstSeenAt  DateTime  @default(now())
+  lastSeenAt   DateTime  @default(now())
+  // Accounts tried / involved (capped at 20 each). Never passwords.
+  emails       String[]  @default([])
+  userIds      String[]  @default([])
+  // Up to 10 examples: [{ at, method, path, detail }]
+  samples      Json?
+  userAgent    String?
+  // Raw X-Forwarded-For chain, to check how the address was worked out
+  forwardedFor String?
+  city         String?
+  region       String?
+  country      String?
+  autoBlocked  Boolean   @default(false)
+  // Why it was or wasn't blocked, in plain words
+  note         String?
+  resolvedAt   DateTime?
+  resolvedById String?
+
+  @@index([lastSeenAt])
+  @@index([ip])
+  @@index([kind, lastSeenAt])
+}
+
+// An address refused on every request while blocked. The row stays after
+// it expires / is unblocked so repeat offenders get longer blocks.
+model BlockedIp {
+  id           String    @id @default(cuid())
+  ip           String    @unique
+  reason       String
+  // Incident kind that triggered it, or MANUAL
+  kind         String    @default("MANUAL")
+  autoBlocked  Boolean   @default(true)
+  // null = until unblocked by hand
+  blockedUntil DateTime?
+  unblockedAt  DateTime?
+  // Times this address has been blocked (1h → 24h → 7 days)
+  blockCount   Int       @default(1)
+  // Requests refused while blocked
+  blockedHits  Int       @default(0)
+  incidentId   String?
+  city         String?
+  country      String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([blockedUntil])
+}
+
+// Never blocked automatically (office network, VAPT testers, ...).
+model TrustedIp {
+  id          String   @id @default(cuid())
+  ip          String   @unique
+  label       String?
+  createdById String?
+  createdAt   DateTime @default(now())
 }
 
 // ─────────────────────────────────────────────────────────────

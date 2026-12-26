@@ -37,6 +37,7 @@ import {
 import { sendEmail, verifyEmailTemplate, resetPasswordTemplate, loginOtpTemplate, esc } from "../utils/email";
 import { writeAuditLog, getIp } from "../utils/auditLog";
 import { recordLoginEvent, LoginMethod } from "../lib/loginEvents";
+import { noteSignal } from "../lib/securityMonitor";
 import { AuthRequest, invalidateUserSecState } from "../middleware/auth";
 import {
   startSession, adoptLegacySession, endSession, endAllSessions, isSessionActive, touchSession,
@@ -199,6 +200,9 @@ export async function login(req: Request, res: Response): Promise<void> {
     if (!user || !user.isActive || !user.password) {
       await bcrypt.compare(password, TIMING_DUMMY_HASH);
       if (user) recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: user.isActive ? "No password set (Google / phone sign-in only)" : "Account is disabled" });
+      // Not in login history (no such user), but it is what password-list
+      // attacks look like — count it for the attack monitor.
+      else noteSignal(req, "LOGIN_ATTACK", { email, detail: "No account with this email" });
       // Same text as a wrong password, so the reply never reveals whether the email exists.
       unauthorized(res, "Invalid email or password.");
       return;
@@ -699,7 +703,10 @@ export async function verifyLoginOtp(req: Request, res: Response): Promise<void>
     const { email, otp } = parsed.data;
 
     const user: any = await prisma.user.findUnique({ where: { email } });
-    if (!user || !user.isActive) { unauthorized(res, "Invalid or expired code"); return; }
+    if (!user || !user.isActive) {
+      noteSignal(req, "LOGIN_ATTACK", { email, userId: user?.id, detail: user ? "Email code for a disabled account" : "Email code for an account that doesn't exist" });
+      unauthorized(res, "Invalid or expired code"); return;
+    }
 
     if (user.lockedUntil && new Date(user.lockedUntil) > new Date()) {
       const mins = Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 60000);

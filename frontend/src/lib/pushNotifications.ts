@@ -31,7 +31,9 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 // Requests notification permission (if not already granted/denied) and
 // subscribes this browser to push. Safe to call repeatedly — a no-op if
 // already subscribed.
-export async function enablePushNotifications(): Promise<{ ok: boolean; reason?: string }> {
+// subscribePath: the main app's bell uses the org route; the super-admin
+// Security page passes its own (super admins usually belong to no org).
+export async function enablePushNotifications(subscribePath = "/push/subscribe"): Promise<{ ok: boolean; reason?: string }> {
   if (!isPushSupported()) return { ok: false, reason: "Push notifications aren't supported in this browser." };
 
   const permission = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
@@ -49,7 +51,7 @@ export async function enablePushNotifications(): Promise<{ ok: boolean; reason?:
   }
 
   const json = subscription.toJSON();
-  await api.post("/push/subscribe", { endpoint: json.endpoint, keys: json.keys });
+  await api.post(subscribePath, { endpoint: json.endpoint, keys: json.keys });
   return { ok: true };
 }
 

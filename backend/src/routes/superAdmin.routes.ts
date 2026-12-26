@@ -10,6 +10,11 @@ import { listDemoRequests, updateDemoRequest } from "../controllers/contact.cont
 import {
   getOrgLogins, getUserLoginActivity, superAdminSignOutDevice, superAdminSignOutAll, superAdminResetPassword,
 } from "../controllers/superAdminLogins.controller";
+import {
+  getSecurityOverview, listIncidents, reviewIncident, listBlocked, blockAddress, unblockAddress,
+  listTrusted, addTrusted, removeTrusted, listLockedAccounts, unlockAccount,
+  pushStatus, pushSubscribe, pushTest,
+} from "../controllers/securityMonitor.controller";
 
 const router = Router();
 router.use(authenticate, requireSuperAdmin);
@@ -32,6 +37,22 @@ router.delete("/users/:id/sessions",              superAdminSignOutAll);
 router.post("/users/:id/reset-password",          superAdminResetPassword);
 
 // Demo / access requests from landing page
+// Attack monitor — Security page
+router.get("/security/overview",                  getSecurityOverview);
+router.get("/security/incidents",                 listIncidents);
+router.patch("/security/incidents/:id/review",    reviewIncident);
+router.get("/security/blocked",                   listBlocked);
+router.post("/security/block",                    blockAddress);
+router.post("/security/unblock",                  unblockAddress);
+router.get("/security/trusted",                   listTrusted);
+router.post("/security/trusted",                  addTrusted);
+router.delete("/security/trusted/:id",            removeTrusted);
+router.get("/security/locked-accounts",           listLockedAccounts);
+router.post("/security/locked-accounts/:id/unlock", unlockAccount);
+router.get("/security/push",                      pushStatus);
+router.post("/security/push/subscribe",           pushSubscribe);
+router.post("/security/push/test",                pushTest);
+
 router.get("/demo-requests",         listDemoRequests);
 router.patch("/demo-requests/:id",   updateDemoRequest);
 

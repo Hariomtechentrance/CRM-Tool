@@ -56,6 +56,7 @@ const SuperAdminDashboard = lazy(() => import("@/pages/superAdmin/SuperAdminDash
 const SuperAdminOrgsPage = lazy(() => import("@/pages/superAdmin/SuperAdminOrgsPage"));
 const SuperAdminUsersPage = lazy(() => import("@/pages/superAdmin/SuperAdminUsersPage"));
 const SuperAdminModuleRequestsPage = lazy(() => import("@/pages/superAdmin/SuperAdminModuleRequestsPage"));
+const SuperAdminSecurityPage = lazy(() => import("@/pages/superAdmin/SuperAdminSecurityPage"));
 const AccessRequestsPage = lazy(() => import("@/pages/superAdmin/AccessRequestsPage"));
 const SuperAdminLoginPage = lazy(() => import("@/pages/superAdmin/SuperAdminLoginPage"));
 const ComingSoonPage = lazy(() => import("@/pages/ComingSoonPage"));
@@ -178,6 +179,7 @@ export default function App() {
           <Route path="organizations"    element={<SuperAdminOrgsPage />} />
           <Route path="users"            element={<SuperAdminUsersPage />} />
           <Route path="module-requests"  element={<SuperAdminModuleRequestsPage />} />
+          <Route path="security"         element={<SuperAdminSecurityPage />} />
           <Route path="access-requests"  element={<AccessRequestsPage />} />
         </Route>
 

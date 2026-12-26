@@ -1,3 +1,4 @@
+import { pruneSecurityData } from "../lib/securityMonitor";
 import cron from "node-cron";
 import https from "https";
 import http from "http";
@@ -578,6 +579,9 @@ export function startCronJobs() {
 
   // Housekeeping for the run claims above — daily at 3:30 AM
   cron.schedule("30 3 * * *", once("prune-cron-runs", pruneCronRuns), { timezone: "Asia/Kolkata" });
+
+  // Attack-monitor history older than 90 days — daily at 3:40 AM
+  cron.schedule("40 3 * * *", once("prune-security", () => pruneSecurityData().catch((e) => console.error("[CRON] security prune failed:", e?.message ?? e))), { timezone: "Asia/Kolkata" });
 
   console.log("[CRON] Jobs registered: payment reminders, recurring invoices, stock alerts, expiry alerts, lead follow-ups, party follow-ups, appointment reminders, keep-alive");
 }

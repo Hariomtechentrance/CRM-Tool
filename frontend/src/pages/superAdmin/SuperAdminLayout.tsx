@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Outlet, Navigate, NavLink, useNavigate } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
-import { LayoutDashboard, Building2, Users, LogOut, Shield, ChevronRight, Inbox, PackagePlus, Menu, X } from "lucide-react";
+import { LayoutDashboard, Building2, Users, LogOut, Shield, ChevronRight, Inbox, PackagePlus, Menu, X, ShieldAlert } from "lucide-react";
 
 const navLinks = [
   { to: "/super-admin/dashboard",        icon: LayoutDashboard, label: "Dashboard" },
@@ -9,6 +9,7 @@ const navLinks = [
   { to: "/super-admin/users",            icon: Users,           label: "All Users" },
   { to: "/super-admin/module-requests",  icon: PackagePlus,     label: "Module Requests" },
   { to: "/super-admin/access-requests",  icon: Inbox,           label: "Access Requests" },
+  { to: "/super-admin/security",         icon: ShieldAlert,     label: "Security" },
 ];
 
 export default function SuperAdminLayout() {

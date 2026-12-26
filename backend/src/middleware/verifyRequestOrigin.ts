@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { forbidden } from "../utils/response";
+import { noteSignal } from "../lib/securityMonitor";
 
 /**
  * CSRF defence for cookie-authenticated requests.
@@ -40,5 +41,6 @@ export function verifyRequestOrigin(req: Request, res: Response, next: NextFunct
 
   if (source && originAllowed(source)) { next(); return; }
 
+  noteSignal(req, "FORGED_REQUEST", { detail: `${req.method} from ${source || "no origin"}`.slice(0, 200) });
   forbidden(res, "Cross-origin request blocked.");
 }
