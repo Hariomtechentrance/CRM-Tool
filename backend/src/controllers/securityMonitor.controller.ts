@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma";
 import { AuthRequest, invalidateUserSecState } from "../middleware/auth";
 import { ok, badRequest, notFound, serverError } from "../utils/response";
 import { isPushConfigured, sendPushToUserAnyOrg } from "../lib/webPush";
+import { sendEmail, esc } from "../utils/email";
 import {
   RULES, IncidentKind, ipKey, isPrivateKey, isKeyBlocked, blockIp, unblockIp, setTrusted,
   securityStateSnapshot,
@@ -271,12 +272,46 @@ export async function pushSubscribe(req: AuthRequest, res: Response): Promise<vo
   } catch (err) { serverError(res, err); }
 }
 
-export async function pushTest(req: AuthRequest, res: Response): Promise<void> {
+// "Send test alert": one email to the caller and a push to the caller's
+// devices, so a super admin can check both actually reach them. Only the
+// caller gets it, and it doesn't count toward the 30-alerts-an-hour cap.
+const lastTest = new Map<string, number>();
+
+export async function sendTestAlert(req: AuthRequest, res: Response): Promise<void> {
   try {
-    if (!isPushConfigured()) { badRequest(res, "Push isn't set up on the server yet (VAPID keys missing in Render)."); return; }
+    const now = Date.now();
+    if (now - (lastTest.get(req.userId!) ?? 0) < 30_000) { badRequest(res, "Please wait 30 seconds between test alerts."); return; }
+    lastTest.set(req.userId!, now);
+    const me = await prisma.user.findUnique({ where: { id: req.userId! }, select: { email: true } });
+    const stamp = new Date(now).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+
+    let email: { sent: boolean; to?: string; reason?: string };
+    if (alertMode() !== "email + push") email = { sent: false, reason: alertMode() === "off" ? "Alerts are switched off on the server (SECURITY_ALERTS=off)." : "Not sent from the local test copy." };
+    else if (!me?.email) email = { sent: false, reason: "Your account has no email address." };
+    else {
+      try {
+        const base = (process.env.FRONTEND_URL || "http://localhost:5173").split(",")[0].trim();
+        await sendEmail({
+          to: me.email,
+          subject: "Security alert: test",
+          html: `<div style="font-family:Arial,sans-serif;max-width:560px">
+            <h2 style="color:#b91c1c;margin:0 0 12px">Security alert: test</h2>
+            <p style="color:#333;line-height:1.5">This is a test from the BusinessOS attack monitor. Real alerts arrive like this when someone attacks the website.</p>
+            <p><a href="${esc(base)}/super-admin/security" style="background:#4f46e5;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none">Open the Security page</a></p>
+            <p style="color:#999;font-size:12px">BusinessOS attack monitor · ${esc(stamp)} IST</p></div>`,
+        });
+        email = { sent: true, to: me.email };
+      } catch (e) { email = { sent: false, reason: (e as Error).message || "Email could not be sent." }; }
+    }
+
+    let push: { sent: number; devices: number; reason?: string };
     const devices = await prisma.webPushSubscription.count({ where: { userId: req.userId! } });
-    if (!devices) { badRequest(res, "No device is set up yet — click \"Alert me on this device\" first."); return; }
-    await sendPushToUserAnyOrg(req.userId!, { title: "Test security alert", message: "Alerts reach this device. Attacks will show up like this.", link: `/super-admin/security?alert=${Date.now()}` });
-    ok(res, { sent: devices });
+    if (!isPushConfigured()) push = { sent: 0, devices, reason: "Push keys aren't set up on the server yet." };
+    else if (!devices) push = { sent: 0, devices, reason: "No device switched on yet." };
+    else {
+      const sent = await sendPushToUserAnyOrg(req.userId!, { title: "Security alert: test", message: "Alerts reach this device. Real attacks will show up like this.", link: `/super-admin/security?alert=${now}` });
+      push = { sent, devices: await prisma.webPushSubscription.count({ where: { userId: req.userId! } }), ...(sent ? {} : { reason: "The browser's push service refused it — switch alerts on again on that device." }) };
+    }
+    ok(res, { email, push });
   } catch (err) { serverError(res, err); }
 }

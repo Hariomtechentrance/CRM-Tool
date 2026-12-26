@@ -57,17 +57,23 @@ export async function sendPushToUser(
 
 // Every device a user subscribed on, in any organisation — for platform
 // alerts to super admins (security), who aren't tied to one org.
-export async function sendPushToUserAnyOrg(userId: string, payload: PushPayload): Promise<void> {
-  if (!isPushConfigured()) return;
+// Returns how many devices the push service accepted it for.
+export async function sendPushToUserAnyOrg(userId: string, payload: PushPayload): Promise<number> {
+  if (!isPushConfigured()) return 0;
   const subs = await prisma.webPushSubscription.findMany({ where: { userId } });
   const body = JSON.stringify({ title: payload.title, body: payload.message, link: payload.link });
+  let delivered = 0;
   await Promise.all(subs.map(async (sub) => {
     try {
       await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, body);
+      delivered++;
     } catch (err: any) {
       if (err?.statusCode === 404 || err?.statusCode === 410) {
         await prisma.webPushSubscription.delete({ where: { id: sub.id } }).catch(() => {});
+      } else {
+        console.error("[WebPush] Send failed:", err?.statusCode || "", err?.message || err);
       }
     }
   }));
+  return delivered;
 }

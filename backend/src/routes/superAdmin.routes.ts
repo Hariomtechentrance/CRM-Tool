@@ -13,7 +13,7 @@ import {
 import {
   getSecurityOverview, listIncidents, reviewIncident, listBlocked, blockAddress, unblockAddress,
   listTrusted, addTrusted, removeTrusted, listLockedAccounts, unlockAccount,
-  pushStatus, pushSubscribe, pushTest,
+  pushStatus, pushSubscribe, sendTestAlert,
 } from "../controllers/securityMonitor.controller";
 
 const router = Router();
@@ -51,7 +51,7 @@ router.get("/security/locked-accounts",           listLockedAccounts);
 router.post("/security/locked-accounts/:id/unlock", unlockAccount);
 router.get("/security/push",                      pushStatus);
 router.post("/security/push/subscribe",           pushSubscribe);
-router.post("/security/push/test",                pushTest);
+router.post("/security/test-alert",               sendTestAlert);
 
 router.get("/demo-requests",         listDemoRequests);
 router.patch("/demo-requests/:id",   updateDemoRequest);

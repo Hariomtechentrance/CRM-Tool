@@ -136,10 +136,24 @@ export function sanitizeInputs(req: Request, _res: Response, next: NextFunction)
 /**
  * Validates that POST/PUT/PATCH requests declare application/json.
  * Allows multipart and form-urlencoded for file uploads.
+ *
+ * A request with no body at all is let through: there is nothing to parse,
+ * and the browser client (axios) drops the Content-Type header when a POST
+ * has no data — so buttons like "Convert lead", "Check out visitor",
+ * "Resend invite" and "Unlock account" were all being refused with 415.
  */
 export function enforceContentType(req: Request, res: Response, next: NextFunction): void {
   const method = req.method;
   if (!["POST", "PUT", "PATCH"].includes(method)) { next(); return; }
+
+  const len = req.headers["content-length"];
+  const hasBody = req.headers["transfer-encoding"] !== undefined || (len !== undefined && len !== "0");
+  if (!hasBody) {
+    // Express 5 leaves req.body undefined when nothing was sent; handlers
+    // that destructure it (e.g. convertLeadToDeal) would crash.
+    if (req.body === undefined) req.body = {};
+    next(); return;
+  }
 
   const ct = (req.headers["content-type"] || "").toLowerCase();
   const allowed =

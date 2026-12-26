@@ -188,8 +188,16 @@ function AlertsBox() {
   }
   async function test() {
     setBusy(true); setMsg({ text: "" });
-    try { await api.post("/super-admin/security/push/test"); setMsg({ text: "Test alert sent — it should pop up in a few seconds.", ok: true }); }
-    catch (e) { setMsg({ text: errText(e) }); }
+    try {
+      const r = await api.post("/super-admin/security/test-alert");
+      const { email, push } = r.data.data as { email: { sent: boolean; to?: string; reason?: string }; push: { sent: number; devices: number; reason?: string } };
+      const parts = [
+        email.sent ? `Test email sent to ${email.to} — check the inbox (and spam folder).` : `Email: ${email.reason}`,
+        push.sent ? `Notification sent to ${push.sent} device${push.sent === 1 ? "" : "s"} — it should pop up in a few seconds.` : `Device notification: ${push.reason}`,
+      ];
+      setMsg({ text: parts.join(" "), ok: email.sent || push.sent > 0 });
+      setTick((x) => x + 1);
+    } catch (e) { setMsg({ text: errText(e) }); }
     setBusy(false);
   }
 
@@ -221,13 +229,16 @@ function AlertsBox() {
               <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6, flexWrap: "wrap" }}>
                 {here
                   ? <Badge text="On for this device" color="#10b981" />
-                  : <button disabled={busy} onClick={enable} style={S.btn}><Bell size={13} /> Alert me on this device</button>}
-                {here && <button disabled={busy} onClick={test} style={S.ghost}>Send test alert</button>}
+                  : <button disabled={busy} onClick={enable} style={S.btn}><Bell size={13} /> {busy ? "Setting up… (can take up to a minute)" : "Alert me on this device"}</button>}
                 {st && st.devices > 0 && <span style={{ fontSize: 11.5, color: "var(--text-ghost)" }}>{st.devices} device{st.devices === 1 ? "" : "s"} set up</span>}
               </div>
             )}
           </div>
         </div>
+      </div>
+      <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <button disabled={busy} onClick={test} style={S.ghost}><ShieldAlert size={13} /> Send test alert</button>
+        <span style={{ fontSize: 11.5, color: "var(--text-ghost)" }}>Sends one test email to you{pushReady ? " and a notification to your devices" : ""}. Nobody else gets it.</span>
       </div>
       {msg.text && <div style={{ marginTop: 10 }}><Msg {...msg} /></div>}
     </div>
