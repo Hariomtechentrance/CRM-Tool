@@ -45,6 +45,25 @@ export function errorHandler(
     return;
   }
 
+  // A request body that isn't valid JSON is the client's mistake, not a
+  // server crash — answer 400 instead of 500 (and never echo the parser's
+  // message, which quotes the raw body back).
+  if (err.type === "entity.parse.failed") {
+    res.status(400).json({ success: false, message: "Request body is not valid JSON." });
+    return;
+  }
+
+  // Other errors that already carry a 4xx status (CORS origin rejection,
+  // body-parser charset/encoding errors, http-errors from middleware) keep
+  // that status instead of being turned into a 500.
+  const status = Number((err as any).status ?? (err as any).statusCode);
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    if (!res.headersSent) {
+      res.status(status).json({ success: false, message: status === 403 ? "Forbidden" : "Bad request" });
+    }
+    return;
+  }
+
   const isDbError = DB_ERROR_PATTERNS.some((p) => err.message?.includes(p));
   if (isDbError) {
     dbBreaker.fail();

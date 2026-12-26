@@ -1,4 +1,4 @@
-import { prisma } from "../lib/prisma";
+import { orgIdentity } from "./orgIdentity";
 
 /**
  * White Band Associates gets a number of organisation-specific rules
@@ -19,11 +19,7 @@ export function isWBAOrg(
 
 /** Same check, given only an organization id. */
 export async function isWBAOrgId(organizationId: string): Promise<boolean> {
-  const org = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    select: { id: true, slug: true, name: true },
-  });
-  return isWBAOrg(org);
+  return isWBAOrg(await orgIdentity(organizationId));
 }
 
 /** Milliseconds in the default "act within" window for a lead with no follow-up date. */

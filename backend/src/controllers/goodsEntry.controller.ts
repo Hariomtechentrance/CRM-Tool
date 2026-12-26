@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, notFound, serverError } from "../utils/response";
 
@@ -44,9 +45,7 @@ export async function createGoodsEntry(req: OrgRequest, res: Response): Promise<
       partyName, partyId, vehicleNumber, personName, remarks, referenceNo, warehouseId,
     } = req.body;
 
-    const count = await prisma.goodsEntry.count({ where: { organizationId: orgId, direction } });
-    const prefix = direction === "INWARD" ? "GRN" : "DSP";
-    const entryNumber = `${prefix}-${String(count + 1).padStart(4, "0")}`;
+    const entryNumber = await nextDocNumber(orgId, SEQ.goodsEntry(direction));
 
     const entry = await prisma.goodsEntry.create({
       data: {

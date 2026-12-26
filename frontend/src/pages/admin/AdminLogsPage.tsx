@@ -3,6 +3,7 @@ import api from "@/lib/api";
 import { useAuthStore } from "@/stores/authStore";
 import { ScrollText, Search } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "28px 32px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -30,6 +31,7 @@ export default function AdminLogsPage() {
   const [logs, setLogs] = useState<Log[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const limit = 50;
@@ -37,14 +39,14 @@ export default function AdminLogsPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const r = await api.get(`/org-admin/audit-logs?search=${search}&page=${page}&limit=${limit}`);
+      const r = await api.get(`/org-admin/audit-logs?search=${encodeURIComponent(searchQ)}&page=${page}&limit=${limit}`);
       setLogs(r.data.data.logs || []);
       setTotal(r.data.data.total || 0);
     } catch {
       setLogs([]);
     }
     setLoading(false);
-  }, [activeOrg?.id, search, page]);
+  }, [activeOrg?.id, searchQ, page]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { setPage(1); }, [search]);

@@ -73,6 +73,13 @@ export async function createTransfer(req: OrgRequest, res: Response): Promise<vo
     ]);
     if (!from || !to) { notFound(res, "Warehouse not found"); return; }
 
+    // Every product must be this organization's own. Before, any product id
+    // was accepted, and completing the transfer then changed that product's
+    // stock — even another company's.
+    const productIds = [...new Set(data.data.items.map((i) => i.productId))];
+    const owned = await prisma.product.count({ where: { id: { in: productIds }, organizationId: req.organizationId! } });
+    if (owned !== productIds.length) { badRequest(res, "One or more products were not found"); return; }
+
     const transfer = await prisma.stockTransfer.create({
       data: {
         organizationId: req.organizationId!,
@@ -101,43 +108,42 @@ export async function completeTransfer(req: OrgRequest, res: Response): Promise<
       return;
     }
 
-    for (const item of transfer.items) {
-      const product = await prisma.product.findUnique({ where: { id: item.productId } });
-      if (!product) continue;
-      const newStock = Math.max(0, product.currentStock - item.quantity);
-      await prisma.$transaction([
-        prisma.stockMovement.create({
-          data: {
-            organizationId: req.organizationId!,
-            productId: item.productId,
-            warehouseId: transfer.fromWarehouseId,
-            type: "TRANSFER_OUT",
-            quantity: item.quantity,
-            balanceAfter: newStock,
-            referenceType: "StockTransfer",
-            referenceId: transfer.id,
-          },
-        }),
-        prisma.stockMovement.create({
-          data: {
-            organizationId: req.organizationId!,
-            productId: item.productId,
-            warehouseId: transfer.toWarehouseId,
-            type: "TRANSFER_IN",
-            quantity: item.quantity,
-            balanceAfter: newStock + item.quantity,
-            referenceType: "StockTransfer",
-            referenceId: transfer.id,
-          },
-        }),
-        prisma.product.update({ where: { id: item.productId }, data: { currentStock: newStock } }),
-      ]);
-    }
-
-    const updated = await prisma.stockTransfer.update({
-      where: { id: (req.params.id as string) },
-      data: { status: "COMPLETED" },
+    // A transfer moves goods between two of the org's own warehouses, so the
+    // product's total stock (currentStock, one figure per product) does not
+    // change. Before, it was reduced by the transferred quantity, so every
+    // completed transfer made stock disappear. The ledger still gets the
+    // OUT (from) and IN (to) movements.
+    const productIds = [...new Set(transfer.items.map((i) => i.productId))];
+    const products = await prisma.product.findMany({
+      where: { id: { in: productIds }, organizationId: req.organizationId! },
+      select: { id: true, currentStock: true },
     });
+    const stockOf = new Map(products.map((p) => [p.id, p.currentStock]));
+    const base = Date.now();
+    const movements = transfer.items.filter((item) => stockOf.has(item.productId)).flatMap((item, i) => {
+      const stock = stockOf.get(item.productId)!;
+      const common = { organizationId: req.organizationId!, productId: item.productId, quantity: item.quantity, referenceType: "StockTransfer", referenceId: transfer.id };
+      return [
+        // Explicit times keep OUT before IN in the movement history.
+        { ...common, warehouseId: transfer.fromWarehouseId, type: "TRANSFER_OUT" as const, balanceAfter: stock - item.quantity, createdAt: new Date(base + 2 * i) },
+        { ...common, warehouseId: transfer.toWarehouseId, type: "TRANSFER_IN" as const, balanceAfter: stock, createdAt: new Date(base + 2 * i + 1) },
+      ];
+    });
+
+    // Status claim and movements in one transaction: two clicks on
+    // "Complete" (or two tabs) can no longer apply the transfer twice.
+    const applied = await prisma.$transaction(async (tx) => {
+      const claim = await tx.stockTransfer.updateMany({
+        where: { id: transfer.id, organizationId: req.organizationId!, status: { in: ["DRAFT", "IN_TRANSIT"] } },
+        data: { status: "COMPLETED" },
+      });
+      if (claim.count === 0) return false;
+      if (movements.length) await tx.stockMovement.createMany({ data: movements });
+      return true;
+    });
+    if (!applied) { badRequest(res, "Transfer cannot be completed in its current state"); return; }
+
+    const updated = await prisma.stockTransfer.findUnique({ where: { id: transfer.id } });
     ok(res, updated);
   } catch (e) { serverError(res, e); }
 }

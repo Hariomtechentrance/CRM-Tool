@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { Globe, Plus, Search, X, FileText, Package, AlertTriangle, CheckCircle, Clock } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -54,6 +55,7 @@ export default function TradePage() {
   const [summary, setSummary] = useState<Summary|null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [typeFilter, setTypeFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [showModal, setShowModal] = useState(false);
@@ -67,7 +69,7 @@ export default function TradePage() {
     setLoading(true);
     try {
       const [dRes, pRes, sRes] = await Promise.all([
-        api.get(`/trade?search=${search}&type=${typeFilter}&status=${statusFilter}&limit=100`),
+        api.get(`/trade?search=${encodeURIComponent(searchQ)}&type=${typeFilter}&status=${statusFilter}&limit=100`),
         api.get("/parties?limit=200"),
         api.get("/trade/summary"),
       ]);
@@ -76,7 +78,7 @@ export default function TradePage() {
       setSummary(sRes.data.data);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, typeFilter, statusFilter]);
+  }, [searchQ, typeFilter, statusFilter]);
 
   useEffect(() => { load(); }, [load]);
 

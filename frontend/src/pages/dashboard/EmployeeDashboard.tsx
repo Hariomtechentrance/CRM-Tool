@@ -4,7 +4,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { CheckCircle, Clock, AlertCircle, User, Users, Briefcase, Activity, Calendar, TrendingUp, ShieldCheck } from "lucide-react";
 import TodaysFollowUps from "@/components/TodaysFollowUps";
 import { isWBAOrg } from "@/lib/org";
-import { WBA_CATEGORIES, WBA_STATUSES } from "@/pages/wba/WBAPage";
+import { WBA_CATEGORIES, WBA_STATUSES } from "@/pages/wba/wbaConstants";
 
 const today = new Date();
 

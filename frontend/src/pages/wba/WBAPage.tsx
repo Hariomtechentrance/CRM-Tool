@@ -14,24 +14,9 @@ type WBALevel = "OWNER" | "PM" | "LEADERSHIP" | "STAFF";
 const CAN_SEE_ALL: WBALevel[] = ["OWNER", "PM", "LEADERSHIP"];
 const CAN_WRITE: WBALevel[] = ["OWNER", "PM"];
 
-// ── Reference data — the exact categories & statuses given for the
-// White Band Associate service-delivery pipeline. ──────────────────
-export const WBA_CATEGORIES: Record<string, string> = {
-  VAPT: "VAPT",
-  GRC: "GRC",
-  SOC: "SOC",
-  DIGITAL_FORENSICS: "Digital Forensics",
-  AWARENESS_TRAINING: "Awareness Training",
-  COACHING: "Coaching",
-};
-
-export const WBA_STATUSES: Record<string, { label: string; color: string; bg: string }> = {
-  NOT_STARTED: { label: "Not Started", color: "#94a3b8", bg: "#1e293b" },
-  STARTED: { label: "Started", color: "#60a5fa", bg: "#1e3a5f" },
-  ABOUT_TO_COMPLETE: { label: "About to complete", color: "#fbbf24", bg: "#451a03" },
-  AWAITING_CLIENT_CONFIRMATION: { label: "Completed — awaiting client confirmation", color: "#f97316", bg: "#431407" },
-  COMPLETED: { label: "Completed", color: "#4ade80", bg: "#14532d" },
-};
+// Categories & statuses live in ./wbaConstants (re-exported for existing importers).
+import { WBA_CATEGORIES, WBA_STATUSES } from "./wbaConstants";
+export { WBA_CATEGORIES, WBA_STATUSES };
 
 interface Employee { id: string; name: string; designation?: string; }
 interface WBAMember { id: string; employeeDeadline?: string | null; employee: { id: string; name: string; designation?: string; userId?: string | null } }

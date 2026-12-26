@@ -18,6 +18,21 @@ import { writeAuditLog, getIp } from "../utils/auditLog";
  */
 const ENFORCING = process.env.RBAC_ENFORCE === "true";
 
+// Owner/Admin-only controls that are enforced even in report-only mode: each
+// one hands out lasting access or changes org-wide behaviour (an API key or a
+// webhook can pull the organization's data out; automations/custom fields/
+// branding change it for everyone). A pre-VAPT test showed a STAFF login could
+// mint an API key while RBAC_ENFORCE was off. Prod's audit log had zero
+// RBAC_WOULD_BLOCK entries (Sep–Dec 2026), so no real workflow depends on
+// staff reaching these.
+const ALWAYS_ENFORCED = new Set([
+  "apikeys:manage",
+  "webhooks:manage",
+  "automation:manage",
+  "customfields:manage",
+  "branding:manage",
+]);
+
 export function requirePermission(permission: string) {
   if (!isKnownPermission(permission)) {
     // Surface wiring mistakes loudly at startup rather than at request time.
@@ -38,7 +53,7 @@ export function requirePermission(permission: string) {
       return;
     }
 
-    if (ENFORCING) {
+    if (ENFORCING || ALWAYS_ENFORCED.has(permission)) {
       writeAuditLog({
         organizationId: req.organizationId,
         userId: req.userId,

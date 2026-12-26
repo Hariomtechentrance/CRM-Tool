@@ -1,5 +1,7 @@
 ﻿import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
+import { applyStockLines } from "../utils/stockChanges";
 import { OrgRequest } from "../middleware/orgContext";
 import { z } from "zod";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
@@ -22,8 +24,7 @@ const poSchema = z.object({
 });
 
 async function generatePONumber(orgId: string): Promise<string> {
-  const count = await prisma.purchaseOrder.count({ where: { organizationId: orgId } });
-  return `PO-${String(count + 1).padStart(5, "0")}`;
+  return nextDocNumber(orgId, SEQ.purchaseOrder);
 }
 
 function calcItems(items: z.infer<typeof itemSchema>[]) {
@@ -111,37 +112,46 @@ export async function updatePurchaseOrderStatus(req: OrgRequest, res: Response):
     });
     if (!po) { notFound(res, "Purchase order not found"); return; }
 
-    const updated = await prisma.purchaseOrder.update({
-      where: { id: (req.params.id as string) },
-      data: { status },
-    });
-
-    // Auto-receive stock if status = RECEIVED
+    // Auto-receive stock if status = RECEIVED. The status change is claimed
+    // first with a conditional update, so two people pressing "Received" at
+    // the same moment can't both add the stock.
+    let updated;
     if (status === "RECEIVED" && po.status !== "RECEIVED") {
-      for (const item of po.items) {
-        if (!item.productId) continue;
-        const product = await prisma.product.findUnique({ where: { id: item.productId } });
-        if (!product) continue;
-        const qty = item.quantity - item.receivedQty;
-        if (qty <= 0) continue;
-        const newStock = product.currentStock + qty;
-        await prisma.$transaction([
-          prisma.stockMovement.create({
-            data: {
-              organizationId: req.organizationId!,
-              productId: item.productId,
-              warehouseId: po.warehouseId ?? undefined,
-              type: "PURCHASE_IN",
-              quantity: qty,
-              balanceAfter: newStock,
+      const claim = await prisma.purchaseOrder.updateMany({
+        where: { id: po.id, organizationId: req.organizationId!, status: { not: "RECEIVED" } },
+        data: { status },
+      });
+      const lines = claim.count === 1
+        ? po.items
+            .filter((item) => item.productId && item.quantity - item.receivedQty > 0)
+            .map((item) => ({
+              itemId: item.id,
+              productId: item.productId!,
+              change: item.quantity - item.receivedQty,
+              quantity: item.quantity - item.receivedQty,
+              type: "PURCHASE_IN" as const,
+              warehouseId: po.warehouseId ?? null,
               referenceType: "PurchaseOrder",
               referenceId: po.id,
-            },
-          }),
-          prisma.product.update({ where: { id: item.productId }, data: { currentStock: newStock } }),
-          prisma.purchaseOrderItem.update({ where: { id: item.id }, data: { receivedQty: item.quantity } }),
-        ]);
+            }))
+        : [];
+      // All lines in one statement (was ~5 round trips per line).
+      const [fresh, applied] = await Promise.all([
+        prisma.purchaseOrder.findUnique({ where: { id: po.id } }),
+        applyStockLines(req.organizationId!, lines, false),
+      ]);
+      const receivedItemIds = lines.filter((l) => applied.has(l.productId)).map((l) => l.itemId);
+      if (receivedItemIds.length) {
+        await prisma.$executeRaw`
+          UPDATE "PurchaseOrderItem" SET "receivedQty" = quantity
+          WHERE "purchaseOrderId" = ${po.id} AND id = ANY(${receivedItemIds}::text[])`;
       }
+      updated = fresh;
+    } else {
+      updated = await prisma.purchaseOrder.update({
+        where: { id: (req.params.id as string) },
+        data: { status },
+      });
     }
 
     ok(res, updated);

@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import { Response } from "express";
 import bcrypt from "bcryptjs";
 import { prisma } from "../lib/prisma";
@@ -366,26 +367,52 @@ export async function bulkMarkAttendance(req: OrgRequest, res: Response): Promis
     if (!date || !Array.isArray(records) || records.length === 0) {
       badRequest(res, "date and records[] are required"); return;
     }
-    const results = await Promise.all(records.map(async (r) => {
-      const emp = await prisma.employee.findFirst({ where: { id: r.employeeId, organizationId: req.organizationId! } });
-      if (!emp) return null;
-      return prisma.attendance.upsert({
-        where: { employeeId_date: { employeeId: r.employeeId, date: new Date(date) } },
-        create: {
-          organizationId: req.organizationId!, employeeId: r.employeeId, date: new Date(date),
-          status: r.status as any,
-          checkIn:  r.checkIn  ? new Date(`${date}T${r.checkIn}`)  : undefined,
-          checkOut: r.checkOut ? new Date(`${date}T${r.checkOut}`) : undefined,
-        },
-        update: {
-          status: r.status as any,
-          checkIn:  r.checkIn  ? new Date(`${date}T${r.checkIn}`)  : undefined,
-          checkOut: r.checkOut ? new Date(`${date}T${r.checkOut}`) : undefined,
-        },
-      });
-    }));
-    ok(res, { marked: results.filter(Boolean).length });
+    const orgId = req.organizationId!;
+    const day = new Date(date);
+    if (isNaN(day.getTime())) { badRequest(res, "date must be YYYY-MM-DD"); return; }
+    const STATUSES = new Set(["PRESENT", "ABSENT", "HALF_DAY", "LEAVE", "HOLIDAY"]);
+    if (records.some((r) => !r || typeof r.employeeId !== "string" || !STATUSES.has(r.status))) {
+      badRequest(res, "Each record needs an employeeId and a valid status"); return;
+    }
+
+    // Only this organization's employees (one query for all of them).
+    const valid = new Set((await prisma.employee.findMany({
+      where: { organizationId: orgId, id: { in: [...new Set(records.map((r) => r.employeeId))] } },
+      select: { id: true },
+    })).map((e) => e.id));
+    // One row per employee (the last record wins if an employee is repeated).
+    const byEmp = new Map<string, (typeof records)[number]>();
+    for (const r of records) if (valid.has(r.employeeId)) byEmp.set(r.employeeId, r);
+    const rows = [...byEmp.values()];
+
+    // One INSERT … ON CONFLICT for the whole team instead of two queries per
+    // employee (a 200-person team was 400 queries competing for the pool).
+    // Same effect as the per-row upsert: a check-in/out that isn't sent keeps
+    // the value already saved. Times go in as UTC ISO text cast to
+    // timestamp(3) — exactly what Prisma itself stores — so the database
+    // session's timezone can't shift them.
+    if (rows.length) {
+      const iso = (t?: string) => (t ? new Date(`${date}T${t}`).toISOString() : null);
+      await prisma.$executeRaw`
+        INSERT INTO "Attendance" (id, "organizationId", "employeeId", date, status, "checkIn", "checkOut", "createdAt")
+        SELECT v.id, ${orgId}, v.emp, ${day.toISOString()}::timestamp(3), v.status::"AttendanceStatus", v.cin::timestamp(3), v.cout::timestamp(3),
+               (NOW() AT TIME ZONE 'UTC')
+        FROM unnest(${rows.map(() => newRowId())}::text[], ${rows.map((r) => r.employeeId)}::text[],
+                    ${rows.map((r) => r.status)}::text[], ${rows.map((r) => iso(r.checkIn))}::text[],
+                    ${rows.map((r) => iso(r.checkOut))}::text[]) AS v(id, emp, status, cin, cout)
+        ON CONFLICT ("employeeId", date) DO UPDATE SET
+          status = EXCLUDED.status,
+          "checkIn" = COALESCE(EXCLUDED."checkIn", "Attendance"."checkIn"),
+          "checkOut" = COALESCE(EXCLUDED."checkOut", "Attendance"."checkOut")`;
+    }
+    ok(res, { marked: rows.length });
   } catch (e) { serverError(res, e); }
+}
+
+// cuid-length random id for rows written with raw SQL (Prisma's @default(cuid())
+// only applies to Prisma's own inserts).
+function newRowId(): string {
+  return "c" + randomUUID().replace(/-/g, "").slice(0, 24);
 }
 
 export async function generatePayroll(req: OrgRequest, res: Response): Promise<void> {
@@ -454,27 +481,47 @@ export async function autoGeneratePayroll(req: OrgRequest, res: Response): Promi
       return;
     }
 
-    const results = await Promise.all(employees.map(async (emp) => {
-      const { presentDays } = await countAttendanceDays(emp.id, month, year);
+    // Present days for everyone from ONE grouped query (was one query per
+    // employee), then one INSERT … ON CONFLICT for all payroll rows (was one
+    // upsert per employee) — same numbers, 2 round trips for any team size.
+    const from = new Date(year, month - 1, 1);
+    const to   = new Date(year, month, 0, 23, 59, 59);
+    const counts = await prisma.attendance.groupBy({
+      by: ["employeeId", "status"],
+      where: { employeeId: { in: employees.map((e) => e.id) }, date: { gte: from, lte: to } },
+      _count: { _all: true },
+    });
+    const present = new Map<string, number>();
+    for (const c of counts) {
+      const w = c.status === "PRESENT" ? 1 : c.status === "HALF_DAY" ? 0.5 : (c.status === "LEAVE" || c.status === "HOLIDAY") ? 1 : 0;
+      present.set(c.employeeId, (present.get(c.employeeId) ?? 0) + w * c._count._all);
+    }
+
+    const rows = employees.map((emp) => {
+      const presentDays = present.get(emp.id) ?? 0;
       const { basicEarned, grossSalary, pfDeduction, esiDeduction, netSalary } = calcPayroll(
         { salaryType: emp.salaryType, basicSalary: emp.basicSalary, dailyRate: emp.dailyRate, hra: emp.hra, allowances: emp.allowances },
         presentDays, workingDays, 0, hrSettings,
       );
-      return prisma.payroll.upsert({
-        where: { employeeId_month_year: { employeeId: emp.id, month, year } },
-        create: {
-          organizationId: req.organizationId!, employeeId: emp.id,
-          month, year, workingDays, presentDays,
-          basicSalary: basicEarned, hra: emp.hra, allowances: emp.allowances,
-          deductions: 0, pfDeduction, esiDeduction, grossSalary, netSalary,
-        },
-        update: {
-          workingDays, presentDays,
-          basicSalary: basicEarned, hra: emp.hra, allowances: emp.allowances,
-          deductions: 0, pfDeduction, esiDeduction, grossSalary, netSalary,
-        },
-      });
-    }));
+      return { id: newRowId(), emp: emp.id, presentDays, basic: basicEarned, hra: emp.hra, allowances: emp.allowances, pf: pfDeduction, esi: esiDeduction, gross: grossSalary, net: netSalary };
+    });
+    const orgId = req.organizationId!;
+    const col = <K extends keyof (typeof rows)[number]>(k: K) => rows.map((r) => r[k]);
+    const results = await prisma.$queryRaw<any[]>`
+      INSERT INTO "Payroll" (id, "organizationId", "employeeId", month, year, "workingDays", "presentDays",
+                             "basicSalary", hra, allowances, deductions, "pfDeduction", "esiDeduction", "grossSalary", "netSalary", "createdAt")
+      SELECT v.id, ${orgId}, v.emp, ${month}::int, ${year}::int, ${workingDays}::int, v.present, v.basic, v.hra, v.allow, 0, v.pf, v.esi, v.gross, v.net,
+             (NOW() AT TIME ZONE 'UTC') -- Prisma stores UTC; the column default would use the session's timezone
+      FROM unnest(${col("id")}::text[], ${col("emp")}::text[], ${col("presentDays")}::float8[], ${col("basic")}::float8[],
+                  ${col("hra")}::float8[], ${col("allowances")}::float8[], ${col("pf")}::float8[], ${col("esi")}::float8[],
+                  ${col("gross")}::float8[], ${col("net")}::float8[])
+           AS v(id, emp, present, basic, hra, allow, pf, esi, gross, net)
+      ON CONFLICT ("employeeId", month, year) DO UPDATE SET
+        "workingDays" = EXCLUDED."workingDays", "presentDays" = EXCLUDED."presentDays",
+        "basicSalary" = EXCLUDED."basicSalary", hra = EXCLUDED.hra, allowances = EXCLUDED.allowances,
+        deductions = 0, "pfDeduction" = EXCLUDED."pfDeduction", "esiDeduction" = EXCLUDED."esiDeduction",
+        "grossSalary" = EXCLUDED."grossSalary", "netSalary" = EXCLUDED."netSalary"
+      RETURNING *`;
 
     const totalNetSalary = results.reduce((s, p) => s + p.netSalary, 0);
     ok(res, {

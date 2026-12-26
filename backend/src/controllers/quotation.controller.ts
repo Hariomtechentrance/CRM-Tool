@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, notFound, serverError } from "../utils/response";
 
@@ -99,8 +100,7 @@ export async function createQuotation(req: OrgRequest, res: Response): Promise<v
         : (await prisma.party.create({ data: { organizationId: orgId, type: "CUSTOMER", name: customerName, phone, email }, select: { id: true } })).id;
     }
 
-    const count = await prisma.quotation.count({ where: { organizationId: orgId } });
-    const quotationNumber = `QT-${String(count + 1).padStart(4, "0")}`;
+    const quotationNumber = await nextDocNumber(orgId, SEQ.quotation);
 
     const lineItems: any[] = (items || []).map((item: any) => {
       const qty = parseFloat(item.quantity) || 1;

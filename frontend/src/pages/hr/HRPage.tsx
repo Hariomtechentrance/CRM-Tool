@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next';
 import { useAuthStore } from "@/stores/authStore";
 import { isWBAOrg, WBA_DESIGNATIONS, WBA_DEPARTMENTS, WBA_SALARY_TYPES, WBA_LEAVE_TYPES } from "@/lib/org";
 import { ALL_MODULES, expandCarsModule } from "@/lib/modules";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const now = new Date();
@@ -152,6 +153,7 @@ export default function HRPage() {
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -231,7 +233,7 @@ export default function HRPage() {
     try {
       const [sumRes, empRes, shiftRes, orgRes] = await Promise.all([
         api.get("/hr/summary"),
-        api.get(`/hr?search=${search}&limit=200`),
+        api.get(`/hr?search=${encodeURIComponent(searchQ)}&limit=200`),
         api.get("/hr/shifts"),
         api.get("/organizations/current"),
       ]);
@@ -248,7 +250,7 @@ export default function HRPage() {
       }
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   const loadAttendance = useCallback(async () => {
     setAttLoading(true);

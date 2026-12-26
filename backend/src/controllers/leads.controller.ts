@@ -87,13 +87,14 @@ async function assigneeNamesById(orgId: string, ids: (string | null | undefined)
   const unique = [...new Set(ids.filter((x): x is string => !!x))];
   const names = new Map<string, string>();
   if (!unique.length) return names;
-  const emps = await prisma.employee.findMany({ where: { organizationId: orgId, id: { in: unique } }, select: { id: true, name: true } });
+  // Both reads at once (one round trip, not two); an Employee name wins over
+  // a User name for the same id, exactly as before.
+  const [emps, users] = await Promise.all([
+    prisma.employee.findMany({ where: { organizationId: orgId, id: { in: unique } }, select: { id: true, name: true } }),
+    prisma.user.findMany({ where: { id: { in: unique } }, select: { id: true, name: true } }),
+  ]);
+  for (const u of users) names.set(u.id, u.name);
   for (const e of emps) names.set(e.id, e.name);
-  const missing = unique.filter((id) => !names.has(id));
-  if (missing.length) {
-    const users = await prisma.user.findMany({ where: { id: { in: missing } }, select: { id: true, name: true } });
-    for (const u of users) names.set(u.id, u.name);
-  }
   return names;
 }
 
@@ -139,6 +140,24 @@ async function buildLeadWhere(req: OrgRequest, q: Record<string, string | undefi
   const orgId = req.organizationId!;
   const where: any = { organizationId: orgId, isActive: true };
 
+  // Everything this filter needs to know about the org and the caller, read
+  // at once (it used to be up to five DB round trips one after another).
+  // WBA: clients that have reached Service Delivery (a WBAProject exists for
+  // their party) drop out of Lead Management — see below.
+  const wbaInfo = (async () => {
+    if (!(await isWBAOrgId(orgId))) return { wba: false, sdPartyIds: [] as string[] };
+    const rows = await db().wBAProject.findMany({ where: { organizationId: orgId, partyId: { not: null } }, select: { partyId: true } });
+    return { wba: true, sdPartyIds: [...new Set(rows.map((p: { partyId: string | null }) => p.partyId).filter(Boolean))] as string[] };
+  })();
+  const deployraRestricted = (async () =>
+    (await isDeployraOrgId(orgId)) && !isManagerRole(req.memberRole) && !(await isDeployraSalesEmployee(req.userId, orgId)))();
+  const [{ wba, sdPartyIds }, ownEmployeeId, restrictToOwn] = await Promise.all([
+    wbaInfo,
+    getEmployeeIdForUser(req.userId, orgId),
+    deployraRestricted,
+  ]);
+  const ownEmployeeOrNone = ownEmployeeId ?? "__NO_EMPLOYEE_RECORD__";
+
   if (status) {
     if (!(LEAD_STATUSES as readonly string[]).includes(status)) return { error: "Unknown status filter" };
     where.status = status;
@@ -162,7 +181,7 @@ async function buildLeadWhere(req: OrgRequest, q: Record<string, string | undefi
   if (assignedToId) {
     // "me" = the caller's own Employee.id (assignments store Employee ids,
     // not User ids); "none" = unassigned.
-    if (assignedToId === "me") where.assignedToId = (await getEmployeeIdForUser(req.userId, orgId)) ?? "__NO_EMPLOYEE_RECORD__";
+    if (assignedToId === "me") where.assignedToId = ownEmployeeOrNone;
     else if (assignedToId === "none") where.assignedToId = null;
     else where.assignedToId = assignedToId;
   }
@@ -177,10 +196,9 @@ async function buildLeadWhere(req: OrgRequest, q: Record<string, string | undefi
     // dropdown, sourced from the Employee directory), not their User.id —
     // resolve it first or "My Queue" never matches anything they're
     // actually assigned.
-    where.assignedToId = (await getEmployeeIdForUser(req.userId, orgId)) ?? "__NO_EMPLOYEE_RECORD__";
+    where.assignedToId = ownEmployeeOrNone;
     where.status = { notIn: ["WON", "LOST"] };
   }
-  const wba = await isWBAOrgId(orgId);
   // "Due today" worklist: anything with a follow-up date at or before the end
   // of today, not already won/lost, and not explicitly flagged no-follow-up.
   // Used by the dashboard's Today's Follow-ups panel — platform-wide, not WBA-specific.
@@ -219,11 +237,6 @@ async function buildLeadWhere(req: OrgRequest, q: Record<string, string | undefi
   // White Band Associates: once a lead's client has reached Service Delivery
   // (a WBAProject exists for its party), drop it out of Lead Management.
   if (wba) {
-    const sdProjects = await db().wBAProject.findMany({
-      where: { organizationId: orgId, partyId: { not: null } },
-      select: { partyId: true },
-    });
-    const sdPartyIds = [...new Set(sdProjects.map((p: { partyId: string | null }) => p.partyId).filter(Boolean))];
     if (sdPartyIds.length > 0) {
       where.AND = [...(where.AND ?? []), { OR: [{ partyId: null }, { partyId: { notIn: sdPartyIds } }] }];
     }
@@ -233,10 +246,8 @@ async function buildLeadWhere(req: OrgRequest, q: Record<string, string | undefi
   // Sales + Owner/Admin/Manager — anyone else only ever sees leads already
   // assigned to them, no matter what filter they pass. Overrides any
   // assignedToId/myQueue the request tried to set, so it can't be bypassed.
-  if (await isDeployraOrgId(orgId)) {
-    if (!isManagerRole(req.memberRole) && !(await isDeployraSalesEmployee(req.userId, orgId))) {
-      where.assignedToId = (await getEmployeeIdForUser(req.userId, orgId)) ?? "__NO_EMPLOYEE_RECORD__";
-    }
+  if (restrictToOwn) {
+    where.assignedToId = ownEmployeeOrNone;
   }
   return { where };
 }
@@ -622,16 +633,32 @@ export async function bulkImportLeads(req: OrgRequest, res: Response): Promise<v
     // anything else about this importer stays the same for every other org.
     const deployraOrg = await isDeployraOrgId(orgId);
 
+    // Header keys are matched case-/space-insensitively.
+    const normRows = rawLeads.map((rawRow: Record<string, unknown>) => {
+      const row: Record<string, any> = Object.create(null);
+      for (const [k, v] of Object.entries(rawRow ?? {})) row[k.trim().toLowerCase()] = v;
+      return row;
+    });
+
+    // Deduplicate by phone within the same org: every phone in the file is
+    // checked in ONE query (it was one query per row — ~1,000 round trips,
+    // minutes on a far-away database, for a full sheet). A phone repeated
+    // inside the file is also only created once.
+    const filePhones = [...new Set(normRows.map((r: Record<string, any>) => leadPick(r, LEAD_FIELD_ALIASES.phone)).filter(Boolean))] as string[];
+    const knownPhones = new Set<string>();
+    if (filePhones.length) {
+      const existing = await db().lead.findMany({ where: { organizationId: orgId, phone: { in: filePhones } }, select: { phone: true } });
+      for (const e of existing as { phone: string | null }[]) if (e.phone) knownPhones.add(e.phone);
+    }
+
     const batchSize = 50;
     let rowNumber = 1; // header is row 1, so the first data row is row 2
-    for (let i = 0; i < rawLeads.length; i += batchSize) {
-      const batch = rawLeads.slice(i, i + batchSize);
+    for (let i = 0; i < normRows.length; i += batchSize) {
+      const batch = normRows.slice(i, i + batchSize);
       const toCreate: any[] = [];
 
-      for (const rawRow of batch) {
+      for (const row of batch) {
         rowNumber++;
-        const row: Record<string, any> = Object.create(null);
-        for (const [k, v] of Object.entries(rawRow)) row[k.trim().toLowerCase()] = v;
 
         const directName = leadPick(row, LEAD_FIELD_ALIASES.name);
         const combinedName = [leadPick(row, LEAD_FIELD_ALIASES.firstName), leadPick(row, LEAD_FIELD_ALIASES.lastName)].filter(Boolean).join(" ").trim();
@@ -663,10 +690,10 @@ export async function bulkImportLeads(req: OrgRequest, res: Response): Promise<v
           continue;
         }
 
-        // Deduplicate by phone within same org
+        // Deduplicate by phone within same org (looked up above).
         if (phone) {
-          const exists = await db().lead.findFirst({ where: { organizationId: orgId, phone } });
-          if (exists) { results.skipped++; continue; }
+          if (knownPhones.has(phone)) { results.skipped++; continue; }
+          knownPhones.add(phone);
         }
 
         // Anything not mapped to a real column (e.g. HubSpot's Record ID,
@@ -841,7 +868,8 @@ export async function getLeadStats(req: OrgRequest, res: Response): Promise<void
 
     // Overdue: past its follow-up (WBA also: 48h with no follow-up date at
     // all). Leads explicitly marked "no follow-up needed" are never overdue.
-    const wba = await isWBAOrgId(orgId);
+    // Assignments store the Employee.id, not the login's User.id.
+    const [wba, myEmployeeId] = await Promise.all([isWBAOrgId(orgId), getEmployeeIdForUser(req.userId, orgId)]);
     const overdueWhere = overdueWhereFor(orgId, wba, now);
     const base = { organizationId: orgId, isActive: true };
     const open = { notIn: ["WON", "LOST"] };
@@ -851,13 +879,7 @@ export async function getLeadStats(req: OrgRequest, res: Response): Promise<void
     const todayWhere = wba
       ? { ...base, status: open, noFollowUp: false, nextFollowUpDate: { gte: now, lte: endOfDay } }
       : { ...base, status: open, nextFollowUpDate: { gte: startOfDay, lte: endOfDay } };
-    // Assignments store the Employee.id, not the login's User.id.
-    const myEmployeeId = await getEmployeeIdForUser(req.userId, orgId);
-
-    const [total, won, lost, byStatus, bySource, byRating, pipeline, todayFollowUps, overdue, myQueue] = await Promise.all([
-      db().lead.count({ where: base }),
-      db().lead.count({ where: { ...base, status: "WON" } }),
-      db().lead.count({ where: { ...base, status: "LOST" } }),
+    const [byStatus, bySource, byRating, pipeline, todayFollowUps, overdue, myQueue] = await Promise.all([
       db().lead.groupBy({ by: ["status"], where: base, _count: true }),
       db().lead.groupBy({ by: ["source"], where: base, _count: true }),
       db().lead.groupBy({ by: ["rating"], where: base, _count: true }),
@@ -866,6 +888,13 @@ export async function getLeadStats(req: OrgRequest, res: Response): Promise<void
       db().lead.count({ where: overdueWhere }),
       myEmployeeId ? db().lead.count({ where: { ...base, assignedToId: myEmployeeId, status: open } }) : Promise.resolve(0),
     ]);
+
+    // Total / won / lost come from the status breakdown (they were three
+    // more counts over the same rows).
+    const statusRows = byStatus as { status: string; _count: number }[];
+    const total = statusRows.reduce((sum, r) => sum + r._count, 0);
+    const won = statusRows.find((r) => r.status === "WON")?._count ?? 0;
+    const lost = statusRows.find((r) => r.status === "LOST")?._count ?? 0;
 
     const ratings: Record<string, number> = { HOT: 0, WARM: 0, NORMAL: 0, COLD: 0, NONE: 0 };
     for (const r of byRating as { rating: string | null; _count: number }[]) ratings[r.rating ?? "NONE"] = (ratings[r.rating ?? "NONE"] ?? 0) + r._count;

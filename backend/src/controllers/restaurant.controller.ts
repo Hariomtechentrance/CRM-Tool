@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
 import { AuthRequest } from "../middleware/auth";
 
@@ -11,9 +12,6 @@ function orgId(req: AuthRequest) {
   return (req as any).organizationId as string;
 }
 
-function nextSeq(prefix: string, count: number) {
-  return `${prefix}-${String(count + 1).padStart(4, "0")}`;
-}
 
 // Deduct raw-material stock for a batch of KOT items (menuItemId + quantity),
 // following each item's recipe (MenuItemIngredient). Ingredients with no
@@ -312,8 +310,7 @@ export async function createKOT(req: AuthRequest, res: Response) {
       if (!tableExists) return badRequest(res, "Table not found");
     }
 
-    const count = await db.kOT.count({ where: { organizationId: org } });
-    const kotNumber = nextSeq("KOT", count);
+    const kotNumber = await nextDocNumber(org, SEQ.kot);
 
     // Calculate totals
     let subtotal = 0;
@@ -429,8 +426,7 @@ export async function generateBill(req: AuthRequest, res: Response) {
     const roundOff = Math.round(total) - total;
     const finalTotal = total + roundOff;
 
-    const count = await db.restaurantBill.count({ where: { organizationId: org } });
-    const billNumber = nextSeq("BILL", count);
+    const billNumber = await nextDocNumber(org, SEQ.restaurantBill);
 
     const bill = await db.restaurantBill.create({
       data: {

@@ -158,11 +158,15 @@ export default function DashboardPage() {
         </span>
       </div>
 
+      {/* Outside the loading branch: inside it, the widget mounted, unmounted
+          when the stats load started, and mounted again — fetching all of
+          its follow-up lists twice on every dashboard visit. */}
+      <TodaysFollowUps />
+
       {loading ? (
         <div style={{ padding: 60, textAlign: "center", color: "var(--text-ghost)" }}>{t("dash_loading")}</div>
       ) : (
         <>
-          <TodaysFollowUps />
 
           {/* KPI Row — financial (bento: revenue is the featured hero card) */}
           {/* WBA: no real invoicing happens here (their business is service

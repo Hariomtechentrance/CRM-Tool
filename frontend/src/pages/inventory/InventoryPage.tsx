@@ -6,6 +6,7 @@ import { kDigits, kDecimal, kAlphaNum, kName } from "@/lib/fieldRules";
 import BulkImportModal from "@/components/ui/BulkImportModal";
 import BarcodeScanner from "@/components/BarcodeScanner";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   btn: { background: "linear-gradient(135deg,#6366f1,#8b5cf6)", border: "none", color: "white", padding: "9px 18px", borderRadius: 8, cursor: "pointer", fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 } as React.CSSProperties,
@@ -34,6 +35,7 @@ export default function InventoryPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [showModal, setShowModal] = useState(false);
@@ -52,7 +54,7 @@ export default function InventoryPage() {
     try {
       const [sumRes, prodRes, catRes] = await Promise.all([
         api.get("/inventory/summary"),
-        api.get(`/inventory?search=${search}&limit=100`),
+        api.get(`/inventory?search=${encodeURIComponent(searchQ)}&limit=100`),
         api.get("/inventory/categories"),
       ]);
       setSummary(sumRes.data.data);
@@ -62,7 +64,7 @@ export default function InventoryPage() {
       setLoadError(e?.response?.data?.message || "Failed to load inventory.");
     }
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   useEffect(() => { load(); }, [load]);
 

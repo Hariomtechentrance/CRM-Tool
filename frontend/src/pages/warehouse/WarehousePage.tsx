@@ -3,6 +3,7 @@ import api from "@/lib/api";
 import { Warehouse, Plus, Search, X, ArrowRightLeft } from "lucide-react";
 import { useTranslation } from 'react-i18next';
 import { kAlpha } from "@/lib/fieldRules";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -41,6 +42,7 @@ export default function WarehousePage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [tab, setTab] = useState<"warehouses" | "transfers">("warehouses");
   const [showWhModal, setShowWhModal] = useState(false);
   const [showTrModal, setShowTrModal] = useState(false);
@@ -54,7 +56,7 @@ export default function WarehousePage() {
     try {
       const [wRes, tRes, pRes] = await Promise.all([
         api.get("/warehouses"),
-        api.get(`/warehouses/transfers?search=${search}&limit=100`),
+        api.get(`/warehouses/transfers?search=${encodeURIComponent(searchQ)}&limit=100`),
         api.get("/inventory?limit=200"),
       ]);
       setWarehouses(wRes.data.data || []);
@@ -62,7 +64,7 @@ export default function WarehousePage() {
       setProducts(pRes.data.data?.products || pRes.data.data || []);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   useEffect(() => { load(); }, [load]);
 

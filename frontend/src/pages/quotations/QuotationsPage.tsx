@@ -318,6 +318,14 @@ export default function QuotationsPage() {
   const esc = (s: string | null | undefined) =>
     String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+  // Print is started from here, not by a <script> inside the written page:
+  // the print window inherits the site's Content-Security-Policy, which
+  // blocks inline scripts.
+  const printWhenReady = (win: Window) => {
+    win.focus();
+    setTimeout(() => { try { win.print(); } catch { /* window closed */ } }, 400);
+  };
+
   const openQuotationPrint = (q: Quotation) => {
     const win = window.open("", "_blank", "width=900,height=700");
     if (!win) return;
@@ -326,6 +334,7 @@ export default function QuotationsPage() {
     if (isCarServiceQuotation(q)) {
       win.document.write(carServicePrintHtml(q, activeOrg?.name));
       win.document.close();
+      printWhenReady(win);
       return;
     }
     const rows = (q.items || []).map((item, i) => {
@@ -374,10 +383,10 @@ export default function QuotationsPage() {
     <div style="clear:both"></div>
     ${q.notes  ? `<div class="notes"><strong>Notes:</strong><br/>${esc(q.notes)}</div>` : ""}
     ${q.terms  ? `<div class="notes"><strong>Terms &amp; Conditions:</strong><br/>${esc(q.terms)}</div>` : ""}
-    <script>window.onload=function(){window.print();}<\/script>
     </body></html>`;
     win.document.write(html);
     win.document.close();
+    printWhenReady(win);
   };
 
   return (

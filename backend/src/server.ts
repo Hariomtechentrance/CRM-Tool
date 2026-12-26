@@ -1,6 +1,8 @@
 import "dotenv/config";
 import express from "express";
 import compression from "compression";
+import { requestMetricsMiddleware } from "./lib/requestMetrics";
+import { clampQueryLimit } from "./middleware/clampQueryLimit";
 import cors from "cors";
 import helmet from "helmet";
 import morgan from "morgan";
@@ -10,7 +12,7 @@ import hpp from "hpp";
 import cookieParser from "cookie-parser";
 import { prisma } from "./lib/prisma";
 import { requestTimeout } from "./middleware/requestTimeout";
-import { withCache } from "./middleware/cacheMiddleware";
+import { withCache, invalidateOrgCacheOnWrite } from "./middleware/cacheMiddleware";
 import { dbBreaker } from "./lib/circuitBreaker";
 import { apiCache } from "./lib/cache";
 import { redis } from "./lib/redisClient";
@@ -119,6 +121,10 @@ if (isProd) {
 
 // ── Gzip compression (60-80 % smaller responses) ─────────────
 app.use(compression());
+// Per-request DB query count/time → Server-Timing header + [slow] log line.
+app.use(requestMetricsMiddleware);
+// Caps ?limit= on every list endpoint (see clampQueryLimit.ts).
+app.use(clampQueryLimit);
 
 // ── Per-request timeout (30 s) — releases hung connections ────
 app.use(requestTimeout(30_000));
@@ -203,7 +209,10 @@ app.use(cors({
     // In dev allow any localhost port (Vite picks whatever port is free)
     if (!isProd && /^http:\/\/localhost:\d+$/.test(origin)) return cb(null, true);
     if (prodOrigins.includes(origin)) return cb(null, true);
-    cb(new Error(`CORS: origin ${origin} not allowed`));
+    // Any other site → a clean 403 (the error handler passes 4xx through).
+    // A plain Error here used to surface as HTTP 500, which security scanners
+    // report as an unhandled server error.
+    cb(Object.assign(new Error("Origin not allowed"), { status: 403 }));
   },
   credentials: true,
   methods: ["GET","POST","PUT","PATCH","DELETE","OPTIONS"],
@@ -374,6 +383,26 @@ const strictLimiter = rateLimit({
   skipSuccessfulRequests: false,
 });
 
+// Public patient portal — 10 lookups per 15 min per IP.
+const portalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: (req) => `ip:${callerIp(req)}`,
+  store: makeRLStore("rl_portal:"),
+  passOnStoreError: true,
+  message: { success: false, message: "Too many attempts. Please wait 15 minutes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const portalLimiterLocal = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  keyGenerator: (req) => `ip:${callerIp(req)}`,
+  message: { success: false, message: "Too many attempts. Please wait 15 minutes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // ── Fail-closed backstop for credential endpoints ────────────
 // The limiters above use `passOnStoreError: true`, so if Redis is unreachable
 // they stop limiting entirely — a brute-force window. These in-memory limiters
@@ -437,7 +466,15 @@ app.use("/api/auth/login-phone-otp",   replayGuard, strictLimiterLocal, strictLi
 app.use("/api/2fa",                 replayGuard, strictLimiterLocal, strictLimiter);
 app.use("/api/gst",                 heavyLimiter);
 app.use("/api/public/clinic",       authLimiterLocal, authLimiter);
+// Public patient portal (code + mobile → medical record): keyed on IP alone so
+// an attacker can't get fresh attempts by changing the phone number they send.
+app.use("/api/health/portal",       portalLimiterLocal, portalLimiter);
+// Public lead-form submissions (spam / flooding guard) — same per-IP budget.
+app.post("/api/lead-forms/public/:id", portalLimiterLocal, portalLimiter);
 app.use("/api",                     apiLimiter);
+// Any successful write retires that organization's cached GET responses
+// (see cacheMiddleware.ts) — lists show new/edited records immediately.
+app.use("/api",                     invalidateOrgCacheOnWrite);
 
 // ── Health + readiness checks ─────────────────────────────────
 app.get("/api/health", async (_req, res) => {

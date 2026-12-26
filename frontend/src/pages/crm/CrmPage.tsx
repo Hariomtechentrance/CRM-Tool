@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next';
 import { useAuthStore } from "@/stores/authStore";
 import { isWBAOrg, isDeployraOrg } from "@/lib/org";
 import LeadsPage from "@/pages/leads/LeadsPage";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 interface FollowUp {
   id: string;
@@ -133,6 +134,7 @@ export default function CrmPage() {
   const [mainTab, setMainTab] = useState<"parties" | "leads">(showLeadsTab ? "leads" : "parties");
   const [activeTab, setActiveTab]   = useState<PartyType | "ALL">("ALL");
   const [search, setSearch]         = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [parties, setParties]       = useState<Party[]>([]);
   const [stats, setStats]           = useState<CrmStats | null>(null);
   const [loading, setLoading]       = useState(true);
@@ -155,13 +157,13 @@ export default function CrmPage() {
     try {
       const params: Record<string, string | number> = { page, limit: 20 };
       if (activeTab !== "ALL") params.type = activeTab;
-      if (search.trim()) params.search = search.trim();
+      if (searchQ.trim()) params.search = searchQ.trim();
       const res = await api.get<{ data: { parties: Party[]; total: number } }>("/parties", { params });
       setParties(res.data.data.parties);
       setTotal(res.data.data.total);
     } catch { /* ignore */ }
     finally { setLoading(false); }
-  }, [activeTab, search, page]);
+  }, [activeTab, searchQ, page]);
 
   // WBA/Deployra land on the Leads tab by default — skip fetching Parties
   // data until that tab is actually opened, so it isn't wasted on every page load.

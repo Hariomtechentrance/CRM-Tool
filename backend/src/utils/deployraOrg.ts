@@ -1,4 +1,5 @@
 import { prisma } from "../lib/prisma";
+import { orgIdentity } from "./orgIdentity";
 
 /**
  * Deployra Private Limited (our own org) — CRM only tracks Customers, no
@@ -19,11 +20,7 @@ export function isDeployraOrg(
 
 /** Same check, given only an organization id. */
 export async function isDeployraOrgId(organizationId: string): Promise<boolean> {
-  const org = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    select: { id: true, slug: true, name: true },
-  });
-  return isDeployraOrg(org);
+  return isDeployraOrg(await orgIdentity(organizationId));
 }
 
 /**

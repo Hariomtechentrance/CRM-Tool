@@ -1,4 +1,4 @@
-import { prisma } from "../lib/prisma";
+import { orgIdentity } from "./orgIdentity";
 
 /**
  * Shreya Cars — resilient id/slug/name match, same pattern as isWBAOrg /
@@ -17,11 +17,7 @@ export function isShreyaCarsOrg(
 
 /** Same check, given only an organization id. */
 export async function isShreyaCarsOrgId(organizationId: string): Promise<boolean> {
-  const org = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    select: { id: true, slug: true, name: true },
-  });
-  return isShreyaCarsOrg(org);
+  return isShreyaCarsOrg(await orgIdentity(organizationId));
 }
 
 /**

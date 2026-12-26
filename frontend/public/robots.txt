@@ -1,0 +1,5 @@
+# BusinessOS is a signed-in business application; nothing here is meant for search engines.
+User-agent: *
+Allow: /$
+Allow: /login
+Disallow: /

@@ -3,7 +3,7 @@ import { prisma } from "../lib/prisma";
 import { OrgRequest } from "./orgContext";
 import { MemberRole } from "@prisma/client";
 import { forbidden } from "../utils/response";
-import { apiCache } from "../lib/cache";
+import { cachedLoad } from "../lib/cache";
 
 // Same short-TTL cache convention as orgContext.ts's usersec/orgctx caches —
 // a non-OWNER/ADMIN hits this on every request to a module-gated route, so an
@@ -29,8 +29,7 @@ export function requireModuleAccess(moduleKey: string) {
     // Everyone else must have an explicit module grant
     try {
       const cacheKey = `modaccess:${req.userId}:${req.organizationId}:${moduleKey}`;
-      let hasGrant = apiCache.get<boolean>(cacheKey);
-      if (hasGrant === undefined) {
+      const hasGrant = await cachedLoad(cacheKey, MODULE_ACCESS_TTL_MS, async () => {
         const grant = await prisma.userModuleAccess.findUnique({
           where: {
             userId_organizationId_moduleKey: {
@@ -41,9 +40,8 @@ export function requireModuleAccess(moduleKey: string) {
           },
           select: { id: true },
         });
-        hasGrant = !!grant;
-        apiCache.set(cacheKey, hasGrant, MODULE_ACCESS_TTL_MS);
-      }
+        return !!grant;
+      });
 
       if (!hasGrant) {
         forbidden(res, `You do not have access to the ${moduleKey} module.`);
@@ -82,19 +80,17 @@ export async function hasCarsSectionAccess(req: OrgRequest, section: CarsSection
   const role = req.memberRole;
   if (role === MemberRole.OWNER || role === MemberRole.ADMIN) return true;
   const cacheKey = `modaccess:${req.userId}:${req.organizationId}:CARS.${section}`;
-  const cached = apiCache.get<boolean>(cacheKey);
-  if (cached !== undefined) return cached;
-  const grant = await prisma.userModuleAccess.findFirst({
-    where: {
-      userId: req.userId!,
-      organizationId: req.organizationId!,
-      moduleKey: { in: ["CARS", `CARS.${section}`] },
-    },
-    select: { id: true },
+  return cachedLoad(cacheKey, MODULE_ACCESS_TTL_MS, async () => {
+    const grant = await prisma.userModuleAccess.findFirst({
+      where: {
+        userId: req.userId!,
+        organizationId: req.organizationId!,
+        moduleKey: { in: ["CARS", `CARS.${section}`] },
+      },
+      select: { id: true },
+    });
+    return !!grant;
   });
-  const has = !!grant;
-  apiCache.set(cacheKey, has, MODULE_ACCESS_TTL_MS);
-  return has;
 }
 
 // For cross-section endpoints (org-wide stats/reports) that should be
@@ -103,10 +99,20 @@ export async function hasCarsSectionAccess(req: OrgRequest, section: CarsSection
 export async function hasAnyCarsSectionAccess(req: OrgRequest): Promise<boolean> {
   const role = req.memberRole;
   if (role === MemberRole.OWNER || role === MemberRole.ADMIN) return true;
-  for (const section of ALL_CARS_SECTIONS) {
-    if (await hasCarsSectionAccess(req, section)) return true;
-  }
-  return false;
+  // One query for "the whole module or any section" — this used to check the
+  // four sections one after another (up to 4 DB round trips).
+  const cacheKey = `modaccess:${req.userId}:${req.organizationId}:CARS.ANY`;
+  return cachedLoad(cacheKey, MODULE_ACCESS_TTL_MS, async () => {
+    const grant = await prisma.userModuleAccess.findFirst({
+      where: {
+        userId: req.userId!,
+        organizationId: req.organizationId!,
+        moduleKey: { in: ["CARS", ...ALL_CARS_SECTIONS.map((s) => `CARS.${s}`)] },
+      },
+      select: { id: true },
+    });
+    return !!grant;
+  });
 }
 
 export function requireCarsSection(section: CarsSection) {

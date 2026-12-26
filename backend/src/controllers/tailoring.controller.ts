@@ -1,6 +1,7 @@
 import { Response } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, created, badRequest, notFound, serverError, conflict } from "../utils/response";
 import { bustCache } from "../middleware/cacheMiddleware";
@@ -31,8 +32,7 @@ function onlyProvided<T extends Record<string, unknown>>(body: Record<string, un
 // safety net generateInvoiceNumber relies on — so this is not a behavior
 // regression, just a cheaper way to derive the next number.
 async function generateOrderNumber(organizationId: string): Promise<string> {
-  const count = await db().tailorOrder.count({ where: { organizationId } });
-  return `ORD-${String(count + 1).padStart(4, "0")}`;
+  return nextDocNumber(organizationId, SEQ.tailorOrder);
 }
 
 // ── Validators ───────────────────────────────────────────────

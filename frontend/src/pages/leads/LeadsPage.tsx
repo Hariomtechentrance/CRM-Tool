@@ -19,6 +19,7 @@ import {
   MessageSquare, Calendar, RefreshCw, ArrowRight, Trash2, Download, History,
 } from "lucide-react";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   inp: { background: "var(--bg-hover)", border: "1px solid var(--border-input)", borderRadius: 8, padding: "8px 12px", color: "var(--text-primary)", fontSize: 12, outline: "none" } as React.CSSProperties,
@@ -814,6 +815,7 @@ export default function LeadsPage() {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [filterStatus, setFilterStatus] = useState("");
   const [filterSource, setFilterSource] = useState("");
   const [filterGrade, setFilterGrade] = useState("");
@@ -841,7 +843,7 @@ export default function LeadsPage() {
   // Excel download, so a download always matches what's on screen.
   const filterParams = useCallback(() => {
     const params = new URLSearchParams();
-    if (search) params.set("search", search);
+    if (searchQ) params.set("search", searchQ);
     if (filterStatus) params.set("status", filterStatus);
     if (filterSource) params.set("source", filterSource);
     if (filterGrade) params.set("grade", filterGrade);
@@ -852,7 +854,7 @@ export default function LeadsPage() {
     if (filterIndustry) params.set("industry", filterIndustry);
     if (filterCity) params.set("city", filterCity);
     return params;
-  }, [search, filterStatus, filterSource, filterGrade, filterRating, filterAssignee, createdFrom, createdTo, filterIndustry, filterCity]);
+  }, [searchQ, filterStatus, filterSource, filterGrade, filterRating, filterAssignee, createdFrom, createdTo, filterIndustry, filterCity]);
 
   const load = useCallback(async () => {
     setLoading(true);

@@ -1,15 +1,20 @@
 import { Bell, LogOut, User, ChevronDown, AlertCircle, AlertTriangle, Info, X, Menu, Search, Users, TrendingUp, Briefcase, Receipt, Package, Sun, Moon, CheckCircle, HeartPulse, BellRing, Plus, ShieldCheck, Check } from "lucide-react";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useAuthStore } from "@/stores/authStore";
 import { useThemeStore } from "@/stores/themeStore";
 import api from "@/lib/api";
 import { getInitials } from "@/lib/utils";
 import { isPushSupported, isPushSubscribed, enablePushNotifications } from "@/lib/pushNotifications";
-import { WBA_CATEGORIES } from "@/pages/wba/WBAPage";
-import { LeadFormModal } from "@/pages/leads/LeadsPage";
-import { LeadModal as CarLeadModal } from "@/pages/cars/CarsPage";
-import { OrderModal as TailorOrderModal, type Customer as TailorCustomer, type Employee as TailorEmployee } from "@/pages/tailoring/TailoringPage";
+import { WBA_CATEGORIES } from "@/pages/wba/wbaConstants";
+import type { Customer as TailorCustomer, Employee as TailorEmployee } from "@/pages/tailoring/TailoringPage";
+
+// The quick-add popups reuse each module's own form, but are loaded only when
+// someone opens one — importing them directly put the whole Cars, Leads and
+// Tailoring pages into the first download every user waits for.
+const LeadFormModal = lazy(() => import("@/pages/leads/LeadsPage").then(m => ({ default: m.LeadFormModal })));
+const CarLeadModal = lazy(() => import("@/pages/cars/CarsPage").then(m => ({ default: m.LeadModal })));
+const TailorOrderModal = lazy(() => import("@/pages/tailoring/TailoringPage").then(m => ({ default: m.OrderModal })));
 
 interface Alert {
   id: string;
@@ -565,10 +570,12 @@ export default function Header({ onMenuToggle }: HeaderProps) {
         </div>
       </div>
     </header>
-    {showQuickLead && <QuickAddLeadWrapper onClose={() => setShowQuickLead(false)} />}
-    {showQuickCarLead && <CarLeadModal lead={null} onClose={() => setShowQuickCarLead(false)} onSaved={() => {}} />}
-    {showQuickProject && <QuickAddProjectModal onClose={() => setShowQuickProject(false)} />}
-    {showQuickOrder && <QuickAddOrderWrapper onClose={() => setShowQuickOrder(false)} />}
+    <Suspense fallback={null}>
+      {showQuickLead && <QuickAddLeadWrapper onClose={() => setShowQuickLead(false)} />}
+      {showQuickCarLead && <CarLeadModal lead={null} onClose={() => setShowQuickCarLead(false)} onSaved={() => {}} />}
+      {showQuickProject && <QuickAddProjectModal onClose={() => setShowQuickProject(false)} />}
+      {showQuickOrder && <QuickAddOrderWrapper onClose={() => setShowQuickOrder(false)} />}
+    </Suspense>
     </>
   );
 }

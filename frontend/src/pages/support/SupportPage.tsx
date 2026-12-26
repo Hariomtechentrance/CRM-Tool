@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { Headphones, Plus, Search, X, MessageSquare } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -43,6 +44,7 @@ export default function SupportPage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [statusFilter, setStatusFilter] = useState("");
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -54,7 +56,7 @@ export default function SupportPage() {
     try {
       const [sRes, tRes, pRes] = await Promise.all([
         api.get("/support/stats"),
-        api.get(`/support?search=${search}&status=${statusFilter}&limit=100`),
+        api.get(`/support?search=${encodeURIComponent(searchQ)}&status=${statusFilter}&limit=100`),
         api.get("/parties?limit=200"),
       ]);
       setStats(sRes.data.data);
@@ -62,7 +64,7 @@ export default function SupportPage() {
       setParties(pRes.data.data.parties);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, statusFilter]);
+  }, [searchQ, statusFilter]);
 
   useEffect(() => { load(); }, [load]);
 

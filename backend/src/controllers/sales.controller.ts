@@ -1,5 +1,6 @@
 ﻿import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { z } from "zod";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
@@ -36,13 +37,11 @@ const shipmentSchema = z.object({
 });
 
 async function generateSONumber(orgId: string): Promise<string> {
-  const count = await prisma.salesOrder.count({ where: { organizationId: orgId } });
-  return `SO-${String(count + 1).padStart(5, "0")}`;
+  return nextDocNumber(orgId, SEQ.salesOrder);
 }
 
 async function generateShipmentNumber(orgId: string): Promise<string> {
-  const count = await prisma.shipment.count({ where: { organizationId: orgId } });
-  return `SHP-${String(count + 1).padStart(5, "0")}`;
+  return nextDocNumber(orgId, SEQ.shipment);
 }
 
 function calcItems(items: z.infer<typeof itemSchema>[]) {

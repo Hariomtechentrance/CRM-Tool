@@ -4,6 +4,7 @@ import { Briefcase, Plus, Search, X, TrendingUp, LayoutList, Kanban, Target, Dol
 import DocumentsPanel from "@/components/DocumentsPanel";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   title: { fontSize: 22, fontWeight: 700, color: "var(--text-primary)", margin: 0 } as React.CSSProperties,
@@ -44,6 +45,7 @@ export default function DealsPage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [stageFilter, setStageFilter] = useState("");
   const [viewMode, setViewMode] = useState<"table" | "kanban">("kanban");
   const [showModal, setShowModal] = useState(false);
@@ -58,7 +60,7 @@ export default function DealsPage() {
     try {
       const [sRes, dRes, pRes] = await Promise.all([
         api.get("/deals/stats"),
-        api.get(`/deals?limit=300&search=${search}&stage=${stageFilter}`),
+        api.get(`/deals?limit=300&search=${encodeURIComponent(searchQ)}&stage=${stageFilter}`),
         api.get("/parties?limit=300"),
       ]);
       setStats(sRes.data.data);
@@ -66,7 +68,7 @@ export default function DealsPage() {
       setParties(pRes.data.data?.parties || pRes.data.data || []);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, stageFilter]);
+  }, [searchQ, stageFilter]);
 
   useEffect(() => { load(); }, [load]);
 

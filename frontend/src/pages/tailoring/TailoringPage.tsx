@@ -13,6 +13,7 @@ import {
   ORDER_STATUSES, ORDER_STATUS_META, FABRIC_PROVIDED_BY,
   type GarmentType,
 } from "@/lib/tailoringCatalog";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   inp: { background: "var(--bg-hover)", border: "1px solid var(--border-input)", borderRadius: 8, padding: "8px 12px", color: "var(--text-primary)", fontSize: 12, outline: "none" } as React.CSSProperties,
@@ -643,6 +644,7 @@ export default function TailoringPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [statusFilter, setStatusFilter] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -660,7 +662,7 @@ export default function TailoringPage() {
       const [statsRes, dueRes, ordersRes, customersRes] = await Promise.all([
         api.get("/tailoring/stats"),
         api.get("/tailoring/due"),
-        api.get("/tailoring/orders", { params: { search: search || undefined, status: statusFilter || undefined, limit: 100 } }),
+        api.get("/tailoring/orders", { params: { search: searchQ || undefined, status: statusFilter || undefined, limit: 100 } }),
         api.get("/tailoring/customers", { params: { limit: 500 } }),
       ]);
       setStats(statsRes.data.data);
@@ -669,7 +671,7 @@ export default function TailoringPage() {
       setCustomers(customersRes.data.data.customers);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, statusFilter]);
+  }, [searchQ, statusFilter]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {

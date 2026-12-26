@@ -9,6 +9,7 @@ import { writeAuditLog, getIp } from "../utils/auditLog";
 import { isShreyaCarsOrgId, isShreyaCarsNonAdmin } from "../utils/shreyaCarsOrg";
 import { getEmployeeIdForUser } from "../utils/employeeLookup";
 import { MemberRole, Prisma } from "@prisma/client";
+import { apiCache } from "../lib/cache";
 
 const db = () => (prisma as any);
 
@@ -29,11 +30,21 @@ function up(s?: string | null): string | undefined {
 // Buyer Leads stat tile, so all three agree on exactly the same leads.
 const NOT_CONTACTED_DEFAULT_WINDOW_DAYS = 60;
 
+// Looked up by every Not Contacted / Contacted / due-today query and every
+// stats call; the field itself is created once per org and kept. A minute's
+// cache saves a round trip on each of those without ever going stale for long.
+const LEAD_STATUS_FIELD_TTL_MS = 60_000;
 async function getLeadStatusFieldId(orgId: string): Promise<string | null> {
+  const cacheKey = `leadstatusfield:${orgId}`;
+  const cached = apiCache.get<string | null>(cacheKey);
+  if (cached !== undefined) return cached;
   const field = await db().customField.findUnique({
     where: { organizationId_entity_fieldKey: { organizationId: orgId, entity: "CAR_BUYER_LEAD", fieldKey: "lead_status" } },
+    select: { id: true },
   });
-  return field?.id ?? null;
+  const id = field?.id ?? null;
+  apiCache.set(cacheKey, id, LEAD_STATUS_FIELD_TTL_MS);
+  return id;
 }
 
 // `raw` is the `notContactedSince` query param: "all" = no lower bound (every
@@ -372,13 +383,36 @@ export async function exportCarLeads(req: OrgRequest, res: Response): Promise<vo
   return queryCarLeads(req, res, "export");
 }
 
+// List endpoints take ?limit= from the client; without a ceiling one request
+// (or a crafted one) could ask for every row of a 30,000-row table at once.
+// 500 is above anything the UI asks for (pages of 50, worklists of 200).
+const LIST_LIMIT_MAX = 500;
+function clampListLimit(raw: unknown, fallback = 50): number {
+  const n = parseInt(String(raw ?? ""));
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(n, LIST_LIMIT_MAX);
+}
+
 async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "export"): Promise<void> {
   try {
     const { status, leadStage, search, assignedToId, dnc, followUp, leadType, contacted, notContacted, notContactedSince, createdFrom, createdTo, page = "1", limit = "50" } = req.query as Record<string, string>;
     const dateRange = createdAtRange(createdFrom, createdTo);
     if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    const where: any = { organizationId: req.organizationId!, isDoNotCall: dnc === "true" };
+    const pageNum = Math.max(parseInt(page) || 1, 1);
+    const take = clampListLimit(limit);
+    const skip = (pageNum - 1) * take;
+    const orgId = req.organizationId!;
+    // The lookups the filter needs don't depend on each other — fetch them
+    // together. Awaited one by one they were up to four sequential DB round
+    // trips before the list query could even start (~170 ms each on prod).
+    const [contactFilter, dueNotContacted, ownLeads] = await Promise.all([
+      contacted === "true" ? contactedWhere(orgId)
+        : notContacted === "true" ? notContactedWhere(orgId, resolveNotContactedSince(notContactedSince))
+        : Promise.resolve(null),
+      followUp === "due" ? notContactedWhere(orgId, resolveNotContactedSince(undefined)) : Promise.resolve(null),
+      shreyaCarsOwnLeadsScope(req),
+    ]);
+    const where: any = { organizationId: orgId, isDoNotCall: dnc === "true" };
     // status=ALL: every rating, Lost / Not Interested included.
     if (status && status !== "ALL") where.status = status;
     if (leadStage) where.leadStage = leadStage;
@@ -388,11 +422,7 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
     // "all") since the unbounded set can be the org's entire buyer-lead
     // history, most of which predates this field and was never meant to
     // count as "needs a first call."
-    if (contacted === "true") {
-      Object.assign(where, await contactedWhere(req.organizationId!));
-    } else if (notContacted === "true") {
-      Object.assign(where, await notContactedWhere(req.organizationId!, resolveNotContactedSince(notContactedSince)));
-    }
+    if (contactFilter) Object.assign(where, contactFilter);
     // An explicit enquiry-date range replaces Not Contacted's default
     // recency window rather than intersecting with it — "This year" should
     // mean the whole year, not silently just the last 60 days of it.
@@ -411,7 +441,7 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
       where.isDoNotCall = false;
       where.OR = [
         { nextFollowUpDate: { lte: endOfToday } },
-        await notContactedWhere(req.organizationId!, resolveNotContactedSince(undefined)),
+        dueNotContacted,
       ];
     }
     // Follow-ups tab: every open lead with any follow-up date at all — past,
@@ -453,7 +483,6 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
     // everyone else (including Manager-role logins) only ever sees leads
     // already assigned to their own account. Overrides any assignedToId the
     // request tried to set, so it can't be bypassed.
-    const ownLeads = await shreyaCarsOwnLeadsScope(req);
     if (ownLeads) where.assignedToId = ownLeads.assignedToId;
     if (search) {
       const searchOr = [
@@ -480,20 +509,23 @@ async function queryCarLeads(req: OrgRequest, res: Response, mode: "list" | "exp
       : { createdAt: "desc" };
     if (mode === "export") { await sendCarLeadsExport(req, res, where, orderBy); return; }
     const [leads, total] = await Promise.all([
-      db().carLead.findMany({ where, skip, take: parseInt(limit), orderBy, include: { booking: true, delivery: true } }),
+      db().carLead.findMany({ where, skip, take, orderBy, include: { booking: true, delivery: true } }),
       db().carLead.count({ where }),
     ]);
 
     // assignedToId has no Prisma relation — attach display names manually
-    // for the cross-assignee follow-up worklists.
-    let leadsOut: any[] = leads;
-    if (followUp === "due" || followUp === "all") {
-      const nameById = await assigneeNamesById(req.organizationId!, leads.map((l: any) => l.assignedToId));
-      leadsOut = leads.map((l: any) => ({ ...l, assignedTo: l.assignedToId ? { name: nameById.get(l.assignedToId) ?? "Unknown" } : null }));
-    }
-    leadsOut = await attachLinkedLeads(req, leadsOut);
+    // for the cross-assignee follow-up worklists. Both lookups only need the
+    // page of leads, so they run together.
+    const needNames = followUp === "due" || followUp === "all";
+    const [nameById, withLinks] = await Promise.all([
+      needNames ? assigneeNamesById(orgId, leads.map((l: any) => l.assignedToId)) : Promise.resolve(null),
+      attachLinkedLeads(req, leads as any[]),
+    ]);
+    const leadsOut = nameById
+      ? withLinks.map((l: any) => ({ ...l, assignedTo: l.assignedToId ? { name: nameById.get(l.assignedToId) ?? "Unknown" } : null }))
+      : withLinks;
 
-    ok(res, { leads: leadsOut, total, page: parseInt(page), limit: parseInt(limit) });
+    ok(res, { leads: leadsOut, total, page: pageNum, limit: take });
   } catch (e) { serverError(res, e); }
 }
 
@@ -604,10 +636,11 @@ async function assigneeNamesById(organizationId: string, ids: (string | null | u
 // Cars own-leads scope).
 async function visibleLeadsByPhone(req: OrgRequest, phones: string[]) {
   if (phones.length === 0) return [];
-  const sections: CarsSection[] = [];
-  for (const s of ["BUYER", "SELLER"] as const) if (await hasCarsSectionAccess(req, s)) sections.push(s);
+  const [buyerOk, sellerOk, ownLeads] = await Promise.all([
+    hasCarsSectionAccess(req, "BUYER"), hasCarsSectionAccess(req, "SELLER"), shreyaCarsOwnLeadsScope(req),
+  ]);
+  const sections: CarsSection[] = [...(buyerOk ? ["BUYER" as const] : []), ...(sellerOk ? ["SELLER" as const] : [])];
   if (sections.length === 0) return [];
-  const ownLeads = await shreyaCarsOwnLeadsScope(req);
   return db().carLead.findMany({
     where: { organizationId: req.organizationId!, phone: { in: phones }, leadType: { in: sections }, ...(ownLeads ?? {}) },
     select: { id: true, phone: true, leadType: true, name: true, interestedMake: true, interestedModel: true, assignedToId: true, assignedToLabel: true },
@@ -1189,18 +1222,26 @@ const CAR_LEAD_SHEET_ANNOTATIONS: { key: string; label: string }[] = [
 // all in the Edit Lead modal, even though the Buyer/Seller template promises
 // ~14 / ~26 extra fields. A single COUNT query short-circuits every call
 // after the first, so this stays cheap on repeat page loads.
+// Once an org's catalog is known to be complete, skip even the COUNT queries
+// for a while — this used to cost two sequential round trips on every stats
+// call (i.e. every Cars tab open). Per process; re-checked every 10 minutes.
+const STANDARD_FIELDS_RECHECK_MS = 10 * 60_000;
+const standardFieldsCheckedAt = new Map<string, number>();
 async function ensureStandardCarCustomFields(orgId: string): Promise<void> {
+  const checkedAt = standardFieldsCheckedAt.get(orgId);
+  if (checkedAt && Date.now() - checkedAt < STANDARD_FIELDS_RECHECK_MS) return;
   const specs: [string, [string, string[]][]][] = [
     ["CAR_BUYER_LEAD", BUYER_LEAD_EXTRA_FIELDS],
     ["CAR_SELLER_LEAD", SELLER_LEAD_EXTRA_FIELDS],
   ];
-  for (const [entity, list] of specs) {
+  const counts = await Promise.all(specs.map(([entity]) => db().customField.count({ where: { organizationId: orgId, entity } })));
+  for (const [i, [entity, list]] of specs.entries()) {
     const wantCount = list.length + CAR_LEAD_SHEET_ANNOTATIONS.length;
-    const existing = await db().customField.count({ where: { organizationId: orgId, entity } });
-    if (existing >= wantCount) continue;
+    if (counts[i] >= wantCount) continue;
     const defs = list.map(([label, keys]) => ({ key: keys[0], label })).concat(CAR_LEAD_SHEET_ANNOTATIONS);
     await upsertImportCustomFieldDefs(orgId, entity, defs);
   }
+  standardFieldsCheckedAt.set(orgId, Date.now());
 }
 
 export async function bulkImportCarLeads(req: OrgRequest, res: Response): Promise<void> {
@@ -1534,7 +1575,9 @@ export async function convertCarLead(req: OrgRequest, res: Response): Promise<vo
 export async function listVehicles(req: OrgRequest, res: Response): Promise<void> {
   try {
     const { status, search, dnc, leadOrigin, page = "1", limit = "50" } = req.query as Record<string, string>;
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const pageNum = Math.max(parseInt(page) || 1, 1);
+    const take = clampListLimit(limit);
+    const skip = (pageNum - 1) * take;
     const where: any = { organizationId: req.organizationId!, isDoNotCall: dnc === "true" };
     if (status) where.status = status;
     // Lets the Vehicles & Insurance list be filtered by where each row
@@ -1557,7 +1600,7 @@ export async function listVehicles(req: OrgRequest, res: Response): Promise<void
     }
     const [vehicles, total] = await Promise.all([
       db().vehicle.findMany({
-        where, skip, take: parseInt(limit),
+        where, skip, take,
         // sourceLead.leadType lets the UI badge a vehicle as "from a buyer
         // lead" vs "from a seller lead" vs a direct Add Vehicle entry (no
         // sourceLead at all) — the client's ask: a visible way to tell which
@@ -1567,7 +1610,7 @@ export async function listVehicles(req: OrgRequest, res: Response): Promise<void
       }),
       db().vehicle.count({ where }),
     ]);
-    ok(res, { vehicles, total, page: parseInt(page), limit: parseInt(limit) });
+    ok(res, { vehicles, total, page: pageNum, limit: take });
   } catch (e) { serverError(res, e); }
 }
 
@@ -1724,23 +1767,32 @@ export async function addCarsAssigneeLabel(req: OrgRequest, res: Response): Prom
 // CarLeadSource enum. Selecting one stores source="OTHER" +
 // sourceOther=<this label>, so no enum migration is ever needed as the
 // list grows. See Organization.carsSourceLabels.
-// ── Custom makes / models / variants ─────────────────────────
+// ── Custom makes / models / variants / fuel / transmission / insurer ──
 // The dropdown catalog lives in the frontend (vehicleCatalog.ts). Anything
-// someone types under "Other" is remembered here per org, so it's offered in
-// the dropdowns next time instead of having to be typed again.
-interface CarsCustomCatalog { makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]> }
+// someone types under "Other" / "Add" is remembered here per org, so it's
+// offered in the dropdowns next time — for everyone in the org — instead of
+// having to be typed again.
+interface CarsCustomCatalog {
+  makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]>;
+  fuels: string[]; transmissions: string[]; insurers: string[];
+}
 const ANY_PARENT = "*";
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 function readCustomCatalog(raw: unknown): CarsCustomCatalog {
   const c = (raw && typeof raw === "object" ? raw : {}) as Partial<CarsCustomCatalog>;
   return {
-    makes: Array.isArray(c.makes) ? c.makes.filter((x) => typeof x === "string") : [],
+    makes: strList(c.makes),
     models: c.models && typeof c.models === "object" ? c.models : {},
     variants: c.variants && typeof c.variants === "object" ? c.variants : {},
+    fuels: strList(c.fuels),
+    transmissions: strList(c.transmissions),
+    insurers: strList(c.insurers),
   };
 }
 const customCatalogSchema = z.object({
-  kind: z.enum(["make", "model", "variant"]),
-  value: z.string().trim().min(1).max(60),
+  kind: z.enum(["make", "model", "variant", "fuel", "transmission", "insurer"]),
+  // Insurer names are long ("… General Insurance Company Limited").
+  value: z.string().trim().min(1).max(200),
   // make (for a model) or model (for a variant); omitted → offered under any.
   parent: z.string().trim().max(60).optional(),
 });
@@ -1758,18 +1810,34 @@ export async function addCarsCustomCatalogEntry(req: OrgRequest, res: Response):
     if (!(await hasAnyCarsSectionAccess(req))) { forbidden(res, "You do not have access to the Cars module."); return; }
     const parsed = customCatalogSchema.safeParse(req.body);
     if (!parsed.success) { badRequest(res, "Validation failed", parsed.error.flatten().fieldErrors); return; }
-    const value = up(parsed.data.value)!;
+    // These fields hold comma-separated lists, so "Dezire, Vento" typed in one
+    // go is two names (it used to be saved as one entry "DEZIRE,VENTO").
+    const values = parsed.data.value.split(",").map((v) => up(v.trim())).filter((v): v is string => !!v && v.length <= 120).slice(0, 10);
+    if (!values.length) { badRequest(res, "Validation failed"); return; }
     const parent = parsed.data.parent ? up(parsed.data.parent)! : ANY_PARENT;
-    const org = await prisma.organization.findUnique({ where: { id: req.organizationId! }, select: { carsCustomCatalog: true } });
-    const cat = readCustomCatalog(org?.carsCustomCatalog);
+    const orgId = req.organizationId!;
     const addTo = (list: string[] | undefined): string[] => {
-      const l = Array.isArray(list) ? list : [];
-      return l.some((x) => x.toUpperCase() === value.toUpperCase()) ? l : [...l, value].slice(-500);
+      let l = Array.isArray(list) ? list : [];
+      for (const value of values) if (!l.some((x) => x.toUpperCase() === value.toUpperCase())) l = [...l, value];
+      return l.slice(-500);
     };
-    if (parsed.data.kind === "make") cat.makes = addTo(cat.makes);
-    else if (parsed.data.kind === "model") cat.models[parent] = addTo(cat.models[parent]);
-    else cat.variants[parent] = addTo(cat.variants[parent]);
-    await prisma.organization.update({ where: { id: req.organizationId! }, data: { carsCustomCatalog: cat as any } });
+    // Row lock: two people adding names at the same moment both get saved
+    // (before, the second save could overwrite the first one's name).
+    const cat = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${orgId} FOR UPDATE`;
+      const org = await tx.organization.findUnique({ where: { id: orgId }, select: { carsCustomCatalog: true } });
+      const c = readCustomCatalog(org?.carsCustomCatalog);
+      switch (parsed.data.kind) {
+        case "make": c.makes = addTo(c.makes); break;
+        case "model": c.models[parent] = addTo(c.models[parent]); break;
+        case "variant": c.variants[parent] = addTo(c.variants[parent]); break;
+        case "fuel": c.fuels = addTo(c.fuels); break;
+        case "transmission": c.transmissions = addTo(c.transmissions); break;
+        case "insurer": c.insurers = addTo(c.insurers); break;
+      }
+      await tx.organization.update({ where: { id: orgId }, data: { carsCustomCatalog: c as any } });
+      return c;
+    });
     ok(res, cat);
   } catch (e) { serverError(res, e); }
 }
@@ -2171,42 +2239,46 @@ export async function listExpiringInsurance(req: OrgRequest, res: Response): Pro
     // latest endDate in Postgres first (cheap, bounded to 200), THEN fetch
     // full Vehicle rows only for that bounded set — the UI needs full rows
     // (clicking a card opens the full edit form), just not 16,000 of them.
-    const matches = await prisma.$queryRaw<{ id: string; endDate: Date }[]>`
-      SELECT v.id, latest."endDate"
-      FROM "Vehicle" v
-      JOIN (
-        SELECT DISTINCT ON ("vehicleId") "vehicleId", "endDate"
+    // One query returns both the first 200 matches and the full counts:
+    // COUNT(*) OVER () is computed over every matching row before LIMIT.
+    // Overdue/upcoming are real counts, not `vehicles.length` after the cap —
+    // otherwise the "Overdue (N)" / "Upcoming (N)" tab labels silently
+    // undercount once a range has more than 200 matches. (Was two separate
+    // queries that each scanned the whole Vehicle table.)
+    // "Latest policy per vehicle" is MAX(endDate) — endDate is NOT NULL, so
+    // this is the same row DISTINCT ON … ORDER BY endDate DESC picked — and
+    // Do-Not-Call vehicles are excluded with an anti-join against the few DNC
+    // rows (index on organizationId, isDoNotCall) instead of joining all
+    // ~34,000 vehicles just to read that flag. Policies always belong to a
+    // vehicle of the same org (FK + addInsurance), and the row fetch below is
+    // org-scoped regardless.
+    const now = new Date();
+    const matches = await prisma.$queryRaw<{ id: string; endDate: Date; total: bigint; overdue: bigint }[]>`
+      SELECT latest."vehicleId" AS id, latest."endDate",
+             COUNT(*) OVER () AS total,
+             COUNT(*) FILTER (WHERE latest."endDate" < ${now}) OVER () AS overdue
+      FROM (
+        SELECT "vehicleId", MAX("endDate") AS "endDate"
         FROM "VehicleInsurance"
         WHERE "organizationId" = ${orgId}
-        ORDER BY "vehicleId", "endDate" DESC
-      ) latest ON latest."vehicleId" = v.id
-      WHERE v."organizationId" = ${orgId} AND v."isDoNotCall" = false AND latest."endDate" <= ${cutoff} ${lowerClause}
-      ORDER BY latest."endDate" ASC
+        GROUP BY "vehicleId"
+      ) latest
+      WHERE latest."endDate" <= ${cutoff} ${lowerClause}
+        AND NOT EXISTS (
+          SELECT 1 FROM "Vehicle" d
+          WHERE d."organizationId" = ${orgId} AND d."isDoNotCall" = true AND d.id = latest."vehicleId"
+        )
+      ORDER BY latest."endDate" ASC, latest."vehicleId" ASC -- stable order for equal expiry dates
       LIMIT 200
     `;
-    // Overdue/upcoming split as real counts, not `vehicles.length` after the
-    // cap — otherwise the "Overdue (N)" / "Upcoming (N)" tab labels silently
-    // undercount once a range has more than 200 matches.
-    const now = new Date();
-    const totalRows = await prisma.$queryRaw<{ total: bigint; overdue: bigint }[]>`
-      SELECT COUNT(*) as total, COUNT(*) FILTER (WHERE latest."endDate" < ${now}) as overdue
-      FROM (
-        SELECT DISTINCT ON ("vehicleId") "vehicleId", "endDate"
-        FROM "VehicleInsurance"
-        WHERE "organizationId" = ${orgId}
-        ORDER BY "vehicleId", "endDate" DESC
-      ) latest
-      JOIN "Vehicle" v ON v.id = latest."vehicleId" AND v."organizationId" = ${orgId} AND v."isDoNotCall" = false
-      WHERE latest."endDate" <= ${cutoff} ${lowerClause}
-    `;
-    const total = Number(totalRows[0]?.total ?? 0);
-    const overdueTotal = Number(totalRows[0]?.overdue ?? 0);
+    const total = Number(matches[0]?.total ?? 0);
+    const overdueTotal = Number(matches[0]?.overdue ?? 0);
     const upcomingTotal = total - overdueTotal;
 
     const orderById = new Map(matches.map((m, i) => [m.id, i]));
     const vehicles = matches.length
       ? await db().vehicle.findMany({
-          where: { id: { in: matches.map(m => m.id) } },
+          where: { id: { in: matches.map(m => m.id) }, organizationId: orgId },
           include: { insurances: { orderBy: { endDate: "desc" }, take: 1 }, sourceLead: { select: { leadType: true } } },
         })
       : [];
@@ -2505,28 +2577,32 @@ export async function getCarsReportSummary(req: OrgRequest, res: Response): Prom
         ORDER BY "vehicleId", "endDate" DESC
       )`;
 
-    const [renewTotals, renewRows, expiringTotals, expiringRows, soldTotals] = await Promise.all([
-      prisma.$queryRaw<{ count: bigint; premium: number | null }[]>`
-        ${renewalsCte} SELECT COUNT(*) AS count, SUM(premium) AS premium FROM p WHERE ${renewalWhere}`,
+    // Each list carries its own totals (window aggregates are computed over
+    // every matching row before LIMIT), so the renewals and expiring CTEs —
+    // each a pass over every policy joined to its vehicle — run once instead
+    // of twice (separate COUNT and row queries before).
+    const [renewRowsRaw, expiringRowsRaw, soldTotals] = await Promise.all([
       prisma.$queryRaw<any[]>`
-        ${renewalsCte} SELECT id, provider, "policyNumber", type, "startDate", "endDate", premium, make, model, "registrationNo", "ownerName", "ownerPhone", saved_at AS "savedAt"
+        ${renewalsCte} SELECT id, provider, "policyNumber", type, "startDate", "endDate", premium, make, model, "registrationNo", "ownerName", "ownerPhone", saved_at AS "savedAt",
+          COUNT(*) OVER () AS "_total", SUM(premium) OVER () AS "_premium"
         FROM p WHERE ${renewalWhere} ORDER BY saved_at DESC LIMIT ${REPORT_LIST_CAP}`,
-      prisma.$queryRaw<{ count: bigint }[]>`
-        ${expiringCte} SELECT COUNT(*) AS count FROM latest l JOIN "Vehicle" v ON v.id = l."vehicleId" AND v."isDoNotCall" = false
-        WHERE l."endDate" >= ${from} AND l."endDate" < ${to}`,
       prisma.$queryRaw<any[]>`
-        ${expiringCte} SELECT l.id, l.provider, l.type, l."startDate", l."endDate", l.premium, v.make, v.model, v."registrationNo", v."ownerName", v."ownerPhone"
+        ${expiringCte} SELECT l.id, l.provider, l.type, l."startDate", l."endDate", l.premium, v.make, v.model, v."registrationNo", v."ownerName", v."ownerPhone",
+          COUNT(*) OVER () AS "_total"
         FROM latest l JOIN "Vehicle" v ON v.id = l."vehicleId" AND v."isDoNotCall" = false
         WHERE l."endDate" >= ${from} AND l."endDate" < ${to} ORDER BY l."endDate" ASC LIMIT ${REPORT_LIST_CAP}`,
       prisma.$queryRaw<{ count: bigint; revenue: number | null }[]>`
         SELECT COUNT(*) AS count, SUM("salePrice") AS revenue FROM "Vehicle"
         WHERE "organizationId" = ${orgId} AND "isDoNotCall" = false AND "soldAt" >= ${from} AND "soldAt" < ${to}`,
     ]);
+    const stripTotals = (rows: any[]) => rows.map(({ _total, _premium, ...row }) => row);
+    const renewRows = stripTotals(renewRowsRaw);
+    const expiringRows = stripTotals(expiringRowsRaw);
 
-    const renewedCount = Number(renewTotals[0]?.count ?? 0);
-    const expiringCount = Number(expiringTotals[0]?.count ?? 0);
+    const renewedCount = Number(renewRowsRaw[0]?._total ?? 0);
+    const expiringCount = Number(expiringRowsRaw[0]?._total ?? 0);
     ok(res, {
-      renewals: { count: renewedCount, premium: Number(renewTotals[0]?.premium ?? 0), rows: renewRows, truncated: renewedCount > renewRows.length },
+      renewals: { count: renewedCount, premium: Number(renewRowsRaw[0]?._premium ?? 0), rows: renewRows, truncated: renewedCount > renewRows.length },
       expiring: { count: expiringCount, rows: expiringRows, truncated: expiringCount > expiringRows.length },
       sold: { count: Number(soldTotals[0]?.count ?? 0), revenue: Number(soldTotals[0]?.revenue ?? 0) },
     });
@@ -2608,14 +2684,25 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
   try {
     const orgId = req.organizationId!;
     const cutoff30 = new Date(); cutoff30.setDate(cutoff30.getDate() + 30); cutoff30.setHours(23, 59, 59, 999);
-    // Lead tiles count the same leads the caller's list shows — a login held
-    // to its own leads must not see org-wide totals.
-    const ownLeads = (await shreyaCarsOwnLeadsScope(req)) ?? {};
     // Same enquiry-date filter as listCarLeads, so the tiles count exactly
     // the period the Buyer/Seller list is showing. Lead tiles only; the
     // vehicle counts below ignore it.
     const dateRange = createdAtRange(req.query.createdFrom, req.query.createdTo);
     if (dateRange === null) { badRequest(res, "Invalid date range"); return; }
+    // "Not Contacted" buyer count — same windowed definition as listCarLeads'
+    // notContacted filter (notContactedSince=<date>|"all" query param), so the
+    // stat tile and the list it links to always agree on the exact same count.
+    // An enquiry-date range replaces the default window, same as the list.
+    const notContactedSinceResolved = dateRange ? undefined : resolveNotContactedSince(req.query.notContactedSince as string | undefined);
+    // Both lookups the counts below need, fetched together (they used to be
+    // awaited one after the other, each a separate DB round trip).
+    // Lead tiles count the same leads the caller's list shows — a login held
+    // to its own leads must not see org-wide totals.
+    const [ownLeadsScope, notContactedBase] = await Promise.all([
+      shreyaCarsOwnLeadsScope(req),
+      notContactedWhere(orgId, notContactedSinceResolved),
+    ]);
+    const ownLeads = ownLeadsScope ?? {};
     // "All salespeople" filter (assignedToId), same as listCarLeads, so an
     // Owner picking one salesperson sees that person's tile counts. Spread
     // before ownLeads so a login held to its own leads can't widen it.
@@ -2625,7 +2712,7 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     // One grouped count each for leads and vehicles; every tile total is
     // summed from them. Was ten separate queries per page load — on a busy
     // org that alone tied up the connection pool (Shreya Cars #7 "slow").
-    const [leadGroups, vehicleGroups, expiringSoonRows] = await Promise.all([
+    const [leadGroups, vehicleGroups, expiringSoonRows, notContactedBuyer] = await Promise.all([
       db().carLead.groupBy({ by: ["leadType", "status"], where: { organizationId: orgId, isDoNotCall: false, ...leadScope }, _count: true }),
       db().vehicle.groupBy({ by: ["status"], where: { organizationId: orgId, isDoNotCall: false }, _count: true }),
       // Counted directly in Postgres instead of pulling every vehicle (+ its
@@ -2633,16 +2720,22 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
       // volumes (tens of thousands of vehicles) that findMany was the
       // single biggest memory allocation on this endpoint, and the reason
       // the service was hitting Render's memory limit and auto-restarting.
+      // Same "latest policy per vehicle, not Do-Not-Call" shape as
+      // listExpiringInsurance (see the comment there).
       prisma.$queryRaw<{ count: bigint }[]>`
         SELECT COUNT(*) as count FROM (
-          SELECT DISTINCT ON ("vehicleId") "vehicleId", "endDate"
+          SELECT "vehicleId", MAX("endDate") AS "endDate"
           FROM "VehicleInsurance"
           WHERE "organizationId" = ${orgId}
-          ORDER BY "vehicleId", "endDate" DESC
+          GROUP BY "vehicleId"
         ) latest
-        JOIN "Vehicle" v ON v.id = latest."vehicleId" AND v."organizationId" = ${orgId} AND v."isDoNotCall" = false
-        WHERE "endDate" <= ${cutoff30}
+        WHERE latest."endDate" <= ${cutoff30}
+          AND NOT EXISTS (
+            SELECT 1 FROM "Vehicle" d
+            WHERE d."organizationId" = ${orgId} AND d."isDoNotCall" = true AND d.id = latest."vehicleId"
+          )
       `,
+      db().carLead.count({ where: { ...notContactedBase, ...leadScope } }),
       // Runs once per org (a COUNT query short-circuits every call after) —
       // this is what puts the full Custom Fields section on every Edit Lead
       // modal from the start, not only after a bulk import has ever run.
@@ -2667,15 +2760,6 @@ export async function getCarsStats(req: OrgRequest, res: Response): Promise<void
     const sold = vRows.find(r => r.status === "SOLD")?._count ?? 0;
 
     const expiringSoon = Number(expiringSoonRows[0]?.count ?? 0);
-
-    // "Not Contacted" buyer count — same windowed definition as listCarLeads'
-    // notContacted filter (notContactedSince=<date>|"all" query param), so the
-    // stat tile and the list it links to always agree on the exact same count.
-    // An enquiry-date range replaces the default window, same as the list.
-    const notContactedSinceResolved = dateRange ? undefined : resolveNotContactedSince(req.query.notContactedSince as string | undefined);
-    const notContactedBuyer = await db().carLead.count({
-      where: { ...(await notContactedWhere(orgId, notContactedSinceResolved)), ...leadScope },
-    });
 
     ok(res, {
       totalLeads, byStatus, totalVehicles, inStock, sold, expiringSoon,

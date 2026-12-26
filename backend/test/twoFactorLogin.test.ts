@@ -7,19 +7,35 @@ const rtCreate = vi.fn();
 const sessFindFirst = vi.fn();
 const sessUpdateMany = vi.fn();
 const sessCreate = vi.fn();
-vi.mock("../src/lib/prisma", () => ({
-  prisma: {
-    user: { findUnique: (...a: unknown[]) => userFindUnique(...a) },
-    organizationMember: { findMany: (...a: unknown[]) => memberFindMany(...a) },
-    refreshToken: { create: (...a: unknown[]) => rtCreate(...a) },
-    userSession: {
+vi.mock("../src/lib/prisma", () => {
+  // Methods a test doesn't set explicitly get a harmless default, so new
+  // queries in the login path (device sessions, login events, …) don't make
+  // this test fail with "x.findMany is not a function".
+  const fallback = (method: string) => async () =>
+    method === "findMany" ? [] : method === "count" ? 0 : method.startsWith("find") ? null : {};
+  const model = (explicit: Record<string, unknown> = {}) =>
+    new Proxy(explicit, { get: (t, k: string) => (k in t ? (t as any)[k] : fallback(k)) });
+  const models: Record<string, unknown> = {
+    user: model({ findUnique: (...a: unknown[]) => userFindUnique(...a) }),
+    organizationMember: model({ findMany: (...a: unknown[]) => memberFindMany(...a) }),
+    refreshToken: model({ create: (...a: unknown[]) => rtCreate(...a) }),
+    userSession: model({
       findFirst: (...a: unknown[]) => sessFindFirst(...a),
       updateMany: (...a: unknown[]) => sessUpdateMany(...a),
       create: (...a: unknown[]) => sessCreate(...a),
+    }),
+  };
+  const prisma = new Proxy(models, {
+    get: (t, k: string) => {
+      if (k === "$transaction") return async (arg: any) => (typeof arg === "function" ? arg(prisma) : Promise.all(arg));
+      // liveSessions() is one raw query; no signed-in devices yet.
+      if (k === "$queryRaw") return async () => [];
+      if (!(k in t)) t[k] = model();
+      return t[k];
     },
-  },
-  withRetry: (f: any) => f(),
-}));
+  });
+  return { prisma, withRetry: (f: any) => f() };
+});
 vi.mock("../src/lib/firebaseAdmin", () => ({ verifyFirebaseIdToken: vi.fn(), isFirebaseConfigured: () => false }));
 vi.mock("../src/lib/jwt", () => ({
   signAccessToken: () => "access.jwt",

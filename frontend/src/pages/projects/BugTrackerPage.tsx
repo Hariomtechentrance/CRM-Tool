@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { Bug, Plus, Search, X, MessageSquare, AlertTriangle, CheckCircle, XCircle, Clock } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -44,6 +45,7 @@ export default function BugTrackerPage() {
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [statusFilter, setStatusFilter] = useState("");
   const [severityFilter, setSeverityFilter] = useState("");
   const [showModal, setShowModal] = useState(false);
@@ -56,7 +58,7 @@ export default function BugTrackerPage() {
     setLoading(true);
     try {
       const params = new URLSearchParams();
-      if (search) params.set("search", search);
+      if (searchQ) params.set("search", searchQ);
       if (statusFilter) params.set("status", statusFilter);
       if (severityFilter) params.set("severity", severityFilter);
 
@@ -70,7 +72,7 @@ export default function BugTrackerPage() {
       setStats(sRes.data.data);
     } catch {}
     setLoading(false);
-  }, [search, statusFilter, severityFilter]);
+  }, [searchQ, statusFilter, severityFilter]);
 
   useEffect(() => { load(); }, [load]);
 

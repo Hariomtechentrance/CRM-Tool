@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from "express";
 import { verifyAccessToken } from "../lib/jwt";
 import { unauthorized } from "../utils/response";
 import { prisma } from "../lib/prisma";
-import { apiCache } from "../lib/cache";
+import { cachedLoad, dropCached } from "../lib/cache";
+import { loadOrgCtxState } from "../lib/orgCtxState";
 import { isSessionActive } from "../lib/deviceSessions";
 
 export interface AuthRequest extends Request {
@@ -24,30 +25,25 @@ interface UserSecState {
 }
 const SEC_TTL_MS = 15_000;
 
-async function loadUserSecState(userId: string): Promise<UserSecState | null> {
-  const cacheKey = `usersec:${userId}`;
-  const hit = apiCache.get<UserSecState>(cacheKey);
-  if (hit) return hit;
-
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { isActive: true, isSuperAdmin: true, lastPasswordChange: true },
+function loadUserSecState(userId: string): Promise<UserSecState | null> {
+  return cachedLoad(`usersec:${userId}`, SEC_TTL_MS, async () => {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { isActive: true, isSuperAdmin: true, lastPasswordChange: true },
+    });
+    if (!user) return null;
+    return {
+      isActive: user.isActive,
+      isSuperAdmin: user.isSuperAdmin,
+      invalidBefore: user.lastPasswordChange ? new Date(user.lastPasswordChange).getTime() : 0,
+    };
   });
-  if (!user) return null;
-
-  const state: UserSecState = {
-    isActive: user.isActive,
-    isSuperAdmin: user.isSuperAdmin,
-    invalidBefore: user.lastPasswordChange ? new Date(user.lastPasswordChange).getTime() : 0,
-  };
-  apiCache.set(cacheKey, state, SEC_TTL_MS);
-  return state;
 }
 
 // Call after any change that must take effect immediately (deactivate, role
 // change, password change, session revoke) to drop the cached security state.
 export function invalidateUserSecState(userId: string): void {
-  apiCache.del(`usersec:${userId}`);
+  dropCached(`usersec:${userId}`);
 }
 
 export async function authenticate(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
@@ -76,7 +72,19 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
   // makes de-activation, demotion and password-change actually revoke a
   // still-valid access token instead of waiting out its 15-minute lifetime.
   try {
-    const sec = await loadUserSecState(payload.userId);
+    // These lookups don't depend on each other, so they share one DB round
+    // trip when their caches have expired (it was three in a row: ~0.5 s on
+    // a far-away database). The org-membership read is only started here to
+    // warm the cache requireOrgContext() reads next; it decides nothing in
+    // this function.
+    const orgHeader = req.headers["x-organization-id"];
+    if (typeof orgHeader === "string" && orgHeader && orgHeader.length <= 64) {
+      loadOrgCtxState(payload.userId, orgHeader).catch(() => {});
+    }
+    const [sec, sessionActive] = await Promise.all([
+      loadUserSecState(payload.userId),
+      payload.sid ? isSessionActive(payload.sid) : Promise.resolve(true),
+    ]);
     if (!sec || !sec.isActive) {
       unauthorized(res, "Account is inactive");
       return;
@@ -88,7 +96,7 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
     // This device was signed out (by the user from another device, by an
     // admin, or by logging out) — stop honouring its access token now rather
     // than when it expires.
-    if (payload.sid && !(await isSessionActive(payload.sid))) {
+    if (!sessionActive) {
       unauthorized(res, "This device was signed out. Please log in again.");
       return;
     }

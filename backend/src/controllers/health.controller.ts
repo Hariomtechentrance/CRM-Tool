@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, created, notFound, badRequest, serverError } from "../utils/response";
 import { sendEmail } from "../utils/email";
@@ -82,8 +83,7 @@ export async function createPatient(req: OrgRequest, res: Response): Promise<voi
     if (!name?.trim()) { badRequest(res, "Patient name is required"); return; }
 
     // Auto-generate patient code
-    const count = await db().patient.count({ where: { organizationId: orgId } });
-    const patientCode = `PT-${String(count + 1).padStart(5, "0")}`;
+    const patientCode = await nextDocNumber(orgId, SEQ.patient);
 
     const patient = await db().patient.create({
       data: {
@@ -523,8 +523,7 @@ export async function createAppointment(req: OrgRequest, res: Response): Promise
     if (!doctor) { notFound(res, "Doctor not found"); return; }
     if (!doctor.isVerified) { badRequest(res, "Doctor is not yet verified"); return; }
 
-    const count = await db().healthAppointment.count({ where: { organizationId: orgId } });
-    const appointmentNo = `APT-${String(count + 1).padStart(5, "0")}`;
+    const appointmentNo = await nextDocNumber(orgId, SEQ.appointment);
 
     const conflict = await db().healthAppointment.findFirst({
       where: { doctorId, appointmentDate: new Date(appointmentDate), timeSlot, status: { in: ["SCHEDULED","CONFIRMED"] } },
@@ -608,16 +607,33 @@ export async function updateAppointment(req: OrgRequest, res: Response): Promise
 
 export async function patientPortal(req: Request, res: Response): Promise<void> {
   try {
-    const { patientCode, orgSlug } = req.query as { patientCode: string; orgSlug: string };
-    if (!patientCode?.trim()) { badRequest(res, "Patient code is required"); return; }
+    // Patient codes are sequential (PT-00001, PT-00002, …), so the code alone
+    // must never unlock a medical record — anyone could walk through them.
+    // The portal now needs the code AND the mobile number registered with the
+    // clinic, sent in a POST body (keeps the phone out of URLs and logs), and
+    // the route is IP rate-limited in server.ts.
+    const body = (req.body ?? {}) as { patientCode?: unknown; phone?: unknown; orgSlug?: unknown };
+    const patientCode = typeof body.patientCode === "string" ? body.patientCode.trim().toUpperCase().slice(0, 40) : "";
+    const phoneDigits = typeof body.phone === "string" ? body.phone.replace(/\D/g, "").slice(-10) : "";
+    const orgSlug = typeof body.orgSlug === "string" ? body.orgSlug.trim().slice(0, 100) : "";
+    if (!patientCode) { badRequest(res, "Patient code is required"); return; }
+    if (phoneDigits.length < 10) { badRequest(res, "Enter the 10-digit mobile number registered with the clinic"); return; }
 
-    // Find org by slug if provided
-    const orgWhere = orgSlug
-      ? { organization: { slug: orgSlug } }
-      : {};
+    const NOT_FOUND = "No patient found with this code and mobile number. Please check both and try again.";
+    const orgWhere = orgSlug ? { organization: { slug: orgSlug } } : {};
+
+    // Same code can exist in several clinics — pick the one whose registered
+    // mobile matches (last 10 digits, so +91 / spaces / dashes don't matter).
+    const candidates = await db().patient.findMany({
+      where: { patientCode, isActive: true, ...orgWhere },
+      select: { id: true, phone: true },
+      take: 50,
+    });
+    const match = candidates.find((c: { phone: string | null }) => (c.phone ?? "").replace(/\D/g, "").slice(-10) === phoneDigits);
+    if (!match) { notFound(res, NOT_FOUND); return; }
 
     const patient = await db().patient.findFirst({
-      where: { patientCode: patientCode.trim().toUpperCase(), isActive: true, ...orgWhere },
+      where: { id: match.id },
       include: {
         organization: { select: { name: true, logo: true, phone: true, email: true } },
         visits: { orderBy: { visitDate: "desc" }, take: 20, select: { id: true, visitDate: true, visitType: true, chiefComplaint: true, diagnosis: true, followUpDate: true, vitalsBP: true, vitalsTemp: true, vitalsPulse: true, vitalsWeight: true } },
@@ -634,7 +650,7 @@ export async function patientPortal(req: Request, res: Response): Promise<void> 
       },
     });
 
-    if (!patient) { notFound(res, "No patient found with this code. Please check and try again."); return; }
+    if (!patient) { notFound(res, NOT_FOUND); return; }
 
     // Strip sensitive internal fields
     const { organizationId, ...safePatient } = patient;

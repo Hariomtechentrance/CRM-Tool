@@ -10,7 +10,10 @@ export async function findDuplicateParties(req: OrgRequest, res: Response): Prom
     const orgId = req.organizationId!;
 
     // Duplicate emails
-    const emailDups: any[] = await prisma.$queryRaw`
+    // The four checks are independent, so they run together (one round trip
+    // instead of four).
+    const [emailDups, phoneDups, gstinDups, nameDups] = await Promise.all([
+    prisma.$queryRaw<any[]>`
       SELECT p.id, p.name, p."displayName", p.email, p.phone, p.mobile, p.gstin, p.type, p."city", p."createdAt"
       FROM "Party" p
       WHERE p."organizationId" = ${orgId}
@@ -24,10 +27,10 @@ export async function findDuplicateParties(req: OrgRequest, res: Response): Prom
             AND LOWER(p2.email) = LOWER(p.email)
         )
       ORDER BY LOWER(p.email), p."createdAt"
-    `;
+    `,
 
     // Duplicate phones (mobile or phone)
-    const phoneDups: any[] = await prisma.$queryRaw`
+    prisma.$queryRaw<any[]>`
       SELECT p.id, p.name, p."displayName", p.email, p.phone, p.mobile, p.gstin, p.type, p."city", p."createdAt"
       FROM "Party" p
       WHERE p."organizationId" = ${orgId}
@@ -44,10 +47,10 @@ export async function findDuplicateParties(req: OrgRequest, res: Response): Prom
             )
         )
       ORDER BY COALESCE(p.phone, p.mobile), p."createdAt"
-    `;
+    `,
 
     // Duplicate GSTIN
-    const gstinDups: any[] = await prisma.$queryRaw`
+    prisma.$queryRaw<any[]>`
       SELECT p.id, p.name, p."displayName", p.email, p.phone, p.mobile, p.gstin, p.type, p."city", p."createdAt"
       FROM "Party" p
       WHERE p."organizationId" = ${orgId}
@@ -61,10 +64,10 @@ export async function findDuplicateParties(req: OrgRequest, res: Response): Prom
             AND LOWER(p2.gstin) = LOWER(p.gstin)
         )
       ORDER BY LOWER(p.gstin), p."createdAt"
-    `;
+    `,
 
     // Similar names — exact same name (case-insensitive)
-    const nameDups: any[] = await prisma.$queryRaw`
+    prisma.$queryRaw<any[]>`
       SELECT p.id, p.name, p."displayName", p.email, p.phone, p.mobile, p.gstin, p.type, p."city", p."createdAt"
       FROM "Party" p
       WHERE p."organizationId" = ${orgId}
@@ -77,7 +80,8 @@ export async function findDuplicateParties(req: OrgRequest, res: Response): Prom
             AND LOWER(TRIM(p2.name)) = LOWER(TRIM(p.name))
         )
       ORDER BY LOWER(TRIM(p.name)), p."createdAt"
-    `;
+    `,
+    ]);
 
     // Group results by the matching field value
     function groupBy(rows: any[], keyFn: (r: any) => string, field: string) {
@@ -158,36 +162,43 @@ export async function findDuplicateProducts(req: OrgRequest, res: Response): Pro
   try {
     const orgId = req.organizationId!;
 
-    const nameDups: any[] = await prisma.$queryRaw`
-      SELECT pr.id, pr.name, pr.sku, pr.category, pr."sellingPrice", pr."createdAt"
+    // Product has no "category" text or "isActive" columns (it has a
+    // categoryId and a status) — this query used to fail on every call, so
+    // the Duplicates page's product tab always errored. Both checks run
+    // together.
+    const [nameDups, skuDups] = await Promise.all([
+    prisma.$queryRaw<any[]>`
+      SELECT pr.id, pr.name, pr.sku, pc.name AS category, pr."sellingPrice", pr."createdAt"
       FROM "Product" pr
+      LEFT JOIN "ProductCategory" pc ON pc.id = pr."categoryId"
       WHERE pr."organizationId" = ${orgId}
-        AND pr."isActive" = true
+        AND pr.status = 'ACTIVE'
         AND EXISTS (
           SELECT 1 FROM "Product" pr2
           WHERE pr2."organizationId" = ${orgId}
-            AND pr2."isActive" = true
+            AND pr2.status = 'ACTIVE'
             AND pr2.id != pr.id
             AND LOWER(TRIM(pr2.name)) = LOWER(TRIM(pr.name))
         )
       ORDER BY LOWER(TRIM(pr.name)), pr."createdAt"
-    `;
-
-    const skuDups: any[] = await prisma.$queryRaw`
-      SELECT pr.id, pr.name, pr.sku, pr.category, pr."sellingPrice", pr."createdAt"
+    `,
+    prisma.$queryRaw<any[]>`
+      SELECT pr.id, pr.name, pr.sku, pc.name AS category, pr."sellingPrice", pr."createdAt"
       FROM "Product" pr
+      LEFT JOIN "ProductCategory" pc ON pc.id = pr."categoryId"
       WHERE pr."organizationId" = ${orgId}
-        AND pr."isActive" = true
+        AND pr.status = 'ACTIVE'
         AND pr.sku IS NOT NULL AND pr.sku != ''
         AND EXISTS (
           SELECT 1 FROM "Product" pr2
           WHERE pr2."organizationId" = ${orgId}
-            AND pr2."isActive" = true
+            AND pr2.status = 'ACTIVE'
             AND pr2.id != pr.id
             AND LOWER(pr2.sku) = LOWER(pr.sku)
         )
       ORDER BY LOWER(pr.sku), pr."createdAt"
-    `;
+    `,
+    ]);
 
     function groupBy(rows: any[], keyFn: (r: any) => string, field: string) {
       const map = new Map<string, any[]>();

@@ -44,17 +44,26 @@ export async function listProjects(req: OrgRequest, res: Response): Promise<void
       orderBy: { createdAt: "desc" },
     });
 
-    // Augment with task completion stats
-    const enriched = await Promise.all(projects.map(async (p: any) => {
-      const taskStats = await db().task.groupBy({
-        by: ["status"],
-        where: { projectId: p.id },
-        _count: { id: true },
-      });
-      const total = taskStats.reduce((s: number, t: any) => s + t._count.id, 0);
-      const done = taskStats.find((t: any) => t.status === "DONE")?._count?.id ?? 0;
+    // Augment with task completion stats — one grouped query for every
+    // project on the page (it was one query per project).
+    const stats = projects.length
+      ? await db().task.groupBy({
+          by: ["projectId", "status"],
+          where: { projectId: { in: projects.map((p: any) => p.id) } },
+          _count: { id: true },
+        })
+      : [];
+    const totals = new Map<string, { total: number; done: number }>();
+    for (const t of stats as any[]) {
+      const cur = totals.get(t.projectId) ?? { total: 0, done: 0 };
+      cur.total += t._count.id;
+      if (t.status === "DONE") cur.done += t._count.id;
+      totals.set(t.projectId, cur);
+    }
+    const enriched = projects.map((p: any) => {
+      const { total, done } = totals.get(p.id) ?? { total: 0, done: 0 };
       return { ...p, taskStats: { total, done, pct: total ? Math.round((done / total) * 100) : 0 } };
-    }));
+    });
 
     ok(res, enriched);
   } catch (err) {
@@ -282,7 +291,10 @@ export async function getTeamDashboard(req: OrgRequest, res: Response): Promise<
   try {
     const orgId = req.organizationId!;
 
-    const [employees, projects] = await Promise.all([
+    // Today's attendance
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    // All four reads are independent — one round trip instead of three.
+    const [employees, projects, taskCounts, attendance] = await Promise.all([
       db().employee.findMany({
         where: { organizationId: orgId, status: "ACTIVE" },
         include: {
@@ -301,17 +313,20 @@ export async function getTeamDashboard(req: OrgRequest, res: Response): Promise<
         orderBy: { createdAt: "desc" },
         take: 20,
       }),
+      // Task counts per employee
+      db().task.groupBy({
+        by: ["assignedToId", "status"],
+        where: { organizationId: orgId, assignedToId: { not: null } },
+        _count: { id: true },
+      }),
+      prisma.attendance.findMany({
+        where: { organizationId: orgId, date: { gte: today } },
+        select: { employeeId: true, status: true },
+      }),
     ]);
 
-    // Task counts per employee
-    const taskCounts = await db().task.groupBy({
-      by: ["assignedToId", "status"],
-      where: { organizationId: orgId, assignedToId: { not: null } },
-      _count: { id: true },
-    });
-
     const taskMap: Record<string, { todo: number; inProgress: number; done: number; total: number }> = {};
-    for (const t of taskCounts) {
+    for (const t of taskCounts as any[]) {
       if (!t.assignedToId) continue;
       if (!taskMap[t.assignedToId]) taskMap[t.assignedToId] = { todo: 0, inProgress: 0, done: 0, total: 0 };
       taskMap[t.assignedToId].total += t._count.id;
@@ -320,12 +335,6 @@ export async function getTeamDashboard(req: OrgRequest, res: Response): Promise<
       if (t.status === "DONE") taskMap[t.assignedToId].done += t._count.id;
     }
 
-    // Today's attendance
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const attendance = await prisma.attendance.findMany({
-      where: { organizationId: orgId, date: { gte: today } },
-      select: { employeeId: true, status: true },
-    });
     const attMap: Record<string, string> = {};
     for (const a of attendance) attMap[a.employeeId] = a.status;
 
@@ -346,12 +355,34 @@ export async function getMyWork(req: OrgRequest, res: Response): Promise<void> {
   try {
     const orgId = req.organizationId!;
     const { employeeId } = req.query as Record<string, string>;
+    // Without an id Prisma would drop the filter and return everyone's work
+    // (time logs across every organization).
+    if (!employeeId || typeof employeeId !== "string") { badRequest(res, "employeeId is required"); return; }
 
-    const tasks = await db().task.findMany({
-      where: { organizationId: orgId, assignedToId: employeeId },
-      include: { project: { select: { id: true, name: true, projectType: true } } },
-      orderBy: [{ priority: "desc" }, { dueDate: "asc" }],
-    });
+    // Independent reads — one round trip instead of three.
+    const [tasks, timeLogs, memberships] = await Promise.all([
+      db().task.findMany({
+        where: { organizationId: orgId, assignedToId: employeeId },
+        include: { project: { select: { id: true, name: true, projectType: true } } },
+        orderBy: [{ priority: "desc" }, { dueDate: "asc" }],
+      }),
+      // Recent time logs — only this organization's employee.
+      db().timeLog.findMany({
+        where: { employeeId, employee: { organizationId: orgId } },
+        include: { task: { select: { id: true, title: true } } },
+        orderBy: { logDate: "desc" },
+        take: 10,
+      }),
+      // Projects this employee is a member of — distinct from `tasks`
+      // (task assignment). A project can be assigned to a developer (e.g. via
+      // a lead conversion) before any task exists under it yet, and it should
+      // still show up here rather than being invisible until a task is added.
+      db().projectMember.findMany({
+        where: { employeeId, project: { organizationId: orgId } },
+        include: { project: { select: { id: true, name: true, status: true, projectType: true, clientName: true, createdAt: true } } },
+        orderBy: { joinedAt: "desc" },
+      }),
+    ]);
 
     // Group by status
     const board = {
@@ -360,24 +391,6 @@ export async function getMyWork(req: OrgRequest, res: Response): Promise<void> {
       IN_REVIEW: tasks.filter((t: any) => t.status === "IN_REVIEW"),
       DONE: tasks.filter((t: any) => t.status === "DONE"),
     };
-
-    // Recent time logs
-    const timeLogs = await db().timeLog.findMany({
-      where: { employeeId },
-      include: { task: { select: { id: true, title: true } } },
-      orderBy: { logDate: "desc" },
-      take: 10,
-    });
-
-    // Projects this employee is a member of — distinct from `tasks` above
-    // (task assignment). A project can be assigned to a developer (e.g. via
-    // a lead conversion) before any task exists under it yet, and it should
-    // still show up here rather than being invisible until a task is added.
-    const memberships = await db().projectMember.findMany({
-      where: { employeeId, project: { organizationId: orgId } },
-      include: { project: { select: { id: true, name: true, status: true, projectType: true, clientName: true, createdAt: true } } },
-      orderBy: { joinedAt: "desc" },
-    });
     const myProjects = memberships.map((m: any) => ({ ...m.project, role: m.role }));
 
     ok(res, { board, tasks, timeLogs, myProjects });

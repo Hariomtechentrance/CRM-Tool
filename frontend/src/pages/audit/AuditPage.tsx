@@ -3,6 +3,7 @@ import { ShieldCheck, Search, Filter } from "lucide-react";
 import api from "@/lib/api";
 import ExportButton from "@/components/ui/ExportButton";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 interface AuditLog {
   id: string;
@@ -26,6 +27,7 @@ export default function AuditPage() {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [resource, setResource] = useState("ALL");
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -35,13 +37,13 @@ export default function AuditPage() {
     setLoading(true);
     try {
       const r = await api.get("/org-admin/audit-logs", {
-        params: { page, limit: PAGE_SIZE, resource: resource !== "ALL" ? resource : undefined, search: search || undefined },
+        params: { page, limit: PAGE_SIZE, resource: resource !== "ALL" ? resource : undefined, search: searchQ || undefined },
       });
       setLogs(r.data.data?.logs || []);
       setTotal(r.data.data?.total || 0);
     } catch { setLogs([]); }
     setLoading(false);
-  }, [page, resource, search]);
+  }, [page, resource, searchQ]);
 
   useEffect(() => { load(); }, [load]);
 

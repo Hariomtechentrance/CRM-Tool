@@ -212,23 +212,20 @@ export async function addTaskComment(req: OrgRequest, res: Response): Promise<vo
 // ── PM: projects where current user (by email) is PROJECT_MANAGER ──
 export async function getMyProjects(req: OrgRequest, res: Response): Promise<void> {
   try {
-    const user = await prisma.user.findUnique({ where: { id: req.userId! }, select: { email: true } });
+    // Admins/owners see all org projects; PM sees only their assigned projects.
+    // The role comes from requireOrgContext (it was re-read here), and the
+    // user + linked-employee reads run together.
+    const isAdmin = req.memberRole === "OWNER" || req.memberRole === "ADMIN";
+    const [user, empByUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: req.userId! }, select: { email: true } }),
+      isAdmin ? Promise.resolve(null) : prisma.employee.findFirst({ where: { organizationId: req.organizationId!, userId: req.userId! } }),
+    ]);
     if (!user) { notFound(res, "User not found"); return; }
 
-    // Find employee linked to this user
-    const emp = await prisma.employee.findFirst({
-      where: {
-        organizationId: req.organizationId!,
-        OR: [{ email: user.email }, { userId: req.userId! }],
-      },
+    // Employee linked to this login, else one with the same email.
+    const emp = isAdmin ? null : empByUser ?? await prisma.employee.findFirst({
+      where: { organizationId: req.organizationId!, email: user.email },
     });
-
-    // Admins/owners see all org projects; PM sees only their assigned projects
-    const orgMembership = await prisma.organizationMember.findFirst({
-      where: { userId: req.userId!, organizationId: req.organizationId! },
-      select: { role: true },
-    });
-    const isAdmin = orgMembership?.role === "OWNER" || orgMembership?.role === "ADMIN";
 
     const projects = await prisma.project.findMany({
       where: {
@@ -334,6 +331,10 @@ export async function removeProjectMember(req: OrgRequest, res: Response): Promi
   try {
     if (!(await assertDeployraCanAssignProject(req, res))) return;
     const { projectId, employeeId } = req.params as { projectId: string; employeeId: string };
+    // The project must belong to the caller's organization — otherwise anyone
+    // could strip members off another organization's project by id.
+    const project = await prisma.project.findFirst({ where: { id: projectId, organizationId: req.organizationId! }, select: { id: true } });
+    if (!project) { notFound(res, "Project not found"); return; }
     await prisma.projectMember.deleteMany({ where: { projectId, employeeId } });
     ok(res, null, "Member removed");
   } catch (e) { serverError(res, e); }

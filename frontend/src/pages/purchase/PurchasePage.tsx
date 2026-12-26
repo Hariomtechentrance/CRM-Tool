@@ -4,6 +4,7 @@ import DocumentsButton from "@/components/DocumentsButton";
 import { ShoppingBag, Plus, Search, X, ChevronDown } from "lucide-react";
 import { kDecimal } from "@/lib/fieldRules";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -40,6 +41,7 @@ export default function PurchasePage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -51,14 +53,14 @@ export default function PurchasePage() {
     setLoading(true);
     try {
       const [ordRes, partyRes] = await Promise.all([
-        api.get(`/purchase-orders?search=${search}&status=${statusFilter}&limit=100`),
+        api.get(`/purchase-orders?search=${encodeURIComponent(searchQ)}&status=${statusFilter}&limit=100`),
         api.get("/parties?limit=200"),
       ]);
       setOrders(ordRes.data.data.orders);
       setParties(partyRes.data.data.parties);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, statusFilter]);
+  }, [searchQ, statusFilter]);
 
   useEffect(() => { load(); }, [load]);
 

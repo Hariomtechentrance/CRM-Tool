@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { Kanban, Plus, Search, X } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -45,6 +46,7 @@ export default function ProjectsPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [showModal, setShowModal] = useState(false);
   const [showTaskModal, setShowTaskModal] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -56,14 +58,14 @@ export default function ProjectsPage() {
     setLoading(true);
     try {
       const [pRes, tRes] = await Promise.all([
-        api.get(`/projects?search=${search}&limit=100`),
+        api.get(`/projects?search=${encodeURIComponent(searchQ)}&limit=100`),
         api.get("/projects/tasks?limit=200"),
       ]);
       setProjects(pRes.data.data.projects);
       setTasks(tRes.data.data.tasks);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   useEffect(() => { load(); }, [load]);
 

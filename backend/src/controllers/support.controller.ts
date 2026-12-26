@@ -1,5 +1,6 @@
 ﻿import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { z } from "zod";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
@@ -18,8 +19,7 @@ const replySchema = z.object({
 });
 
 async function generateTicketNumber(orgId: string): Promise<string> {
-  const count = await prisma.supportTicket.count({ where: { organizationId: orgId } });
-  return `TKT-${String(count + 1).padStart(5, "0")}`;
+  return nextDocNumber(orgId, SEQ.ticket);
 }
 
 export async function listTickets(req: OrgRequest, res: Response): Promise<void> {

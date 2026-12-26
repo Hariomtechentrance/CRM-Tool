@@ -1,3 +1,4 @@
+import { signOAuthState, verifyOAuthState, primaryFrontendUrl } from "../utils/oauthState";
 import { Request, Response } from "express";
 import { google } from "googleapis";
 import { prisma } from "../lib/prisma";
@@ -32,7 +33,7 @@ export async function getAuthUrl(req: OrgRequest, res: Response): Promise<void> 
       access_type: "offline",
       prompt: "consent",
       scope: SCOPES,
-      state: req.userId, // pass userId through the OAuth flow
+      state: signOAuthState(req.userId!, "gmail-legacy"), // signed — see utils/oauthState
     });
     ok(res, { url });
   } catch (err) { serverError(res, err); }
@@ -41,8 +42,9 @@ export async function getAuthUrl(req: OrgRequest, res: Response): Promise<void> 
 // ── OAuth Callback ───────────────────────────────────────────
 export async function handleCallback(req: Request, res: Response): Promise<void> {
   try {
-    const { code, state: userId } = req.query as Record<string, string>;
-    if (!code || !userId) { res.status(400).send("Missing code or state"); return; }
+    const { code, state } = req.query as Record<string, string>;
+    const userId = verifyOAuthState(state, "gmail-legacy");
+    if (!code || !userId) { res.status(400).send("Missing or invalid code/state"); return; }
 
     const oAuth2Client = getOAuthClient();
     const { tokens } = await oAuth2Client.getToken(code);
@@ -72,11 +74,11 @@ export async function handleCallback(req: Request, res: Response): Promise<void>
     });
 
     // Redirect back to the frontend email page
-    const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
+    const frontendUrl = primaryFrontendUrl();
     res.redirect(`${frontendUrl}/email?gmail=connected`);
   } catch (err: any) {
     console.error("Gmail callback error:", err.message);
-    const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
+    const frontendUrl = primaryFrontendUrl();
     res.redirect(`${frontendUrl}/email?gmail=error`);
   }
 }

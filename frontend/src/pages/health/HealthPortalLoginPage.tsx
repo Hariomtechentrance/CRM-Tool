@@ -30,6 +30,7 @@ export default function HealthPortalLoginPage() {
   const [showPw,   setShowPw]   = useState(false);
   const [apiError, setApiError] = useState("");
   const [ptCode,   setPtCode]   = useState("");
+  const [ptPhone,  setPtPhone]  = useState("");
 
   const { register, handleSubmit, formState: { errors, isSubmitting } } = useForm<FormData>({
     resolver: zodResolver(schema),
@@ -66,8 +67,9 @@ export default function HealthPortalLoginPage() {
   // ── Patient code lookup ──────────────────────────────────
   function goToPatientPortal() {
     const code = ptCode.trim().toUpperCase();
-    if (!code) return;
-    navigate(`/patient-portal?code=${encodeURIComponent(code)}&orgSlug=city-care-clinic`);
+    if (!code || ptPhone.replace(/\D/g, "").length < 10) return;
+    // Phone travels in navigation state, not the URL.
+    navigate("/patient-portal", { state: { code, phone: ptPhone, orgSlug: "city-care-clinic" } });
   }
 
   // ── Styles ───────────────────────────────────────────────
@@ -232,7 +234,7 @@ export default function HealthPortalLoginPage() {
             {tab === "patient" && (
               <>
                 <p style={{ fontSize: 13, color: "#6b7280", margin: "0 0 20px" }}>
-                  Enter your Patient Code to view your appointments, prescriptions and medical records — no login needed.
+                  Enter your Patient Code and the mobile number registered with the clinic to view your appointments, prescriptions and medical records.
                 </p>
 
                 <div style={{ marginBottom: 16 }}>
@@ -253,10 +255,24 @@ export default function HealthPortalLoginPage() {
                   </div>
                 </div>
 
+                <div style={{ marginBottom: 16 }}>
+                  <label style={C.label}>Registered Mobile Number</label>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    autoComplete="tel"
+                    value={ptPhone}
+                    onChange={e => setPtPhone(e.target.value.replace(/[^\d+\s-]/g, "").slice(0, 16))}
+                    onKeyDown={e => e.key === "Enter" && goToPatientPortal()}
+                    placeholder="10-digit mobile number"
+                    style={C.input}
+                  />
+                </div>
+
                 <button
                   onClick={goToPatientPortal}
-                  disabled={!ptCode.trim()}
-                  style={{ ...C.btn, opacity: ptCode.trim() ? 1 : 0.5, cursor: ptCode.trim() ? "pointer" : "not-allowed", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
+                  disabled={!ptCode.trim() || ptPhone.replace(/\D/g, "").length < 10}
+                  style={{ ...C.btn, opacity: (ptCode.trim() && ptPhone.replace(/\D/g, "").length >= 10) ? 1 : 0.5, cursor: (ptCode.trim() && ptPhone.replace(/\D/g, "").length >= 10) ? "pointer" : "not-allowed", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}
                 >
                   <Search size={16} /> View My Records
                 </button>

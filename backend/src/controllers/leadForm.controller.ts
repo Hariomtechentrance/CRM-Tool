@@ -141,8 +141,19 @@ export async function submitForm(req: Request, res: Response): Promise<void> {
     });
     if (!form) { res.status(404).json({ success: false, message: "Form not found" }); return; }
 
-    const data = req.body as Record<string, any>;
     const fields = form.fields as Array<{ id: string; label: string; type: string; required: boolean }>;
+    // Public, unauthenticated input: keep only the form's own fields (plus the
+    // standard fallbacks), as trimmed strings with a length cap — the raw body
+    // used to be stored as-is, so anyone could push megabytes or arbitrary keys
+    // into a lead and its submission log.
+    const raw = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const clip = (v: unknown, max: number) =>
+      v == null || typeof v === "object" ? "" : String(v).trim().slice(0, max);
+    const data: Record<string, string> = {};
+    for (const key of [...fields.map(f => f.id), "name", "email", "phone", "company", "city"]) {
+      const v = clip(raw[key], 2000);
+      if (v) data[key] = v;
+    }
 
     // Validate required fields
     for (const field of fields) {
@@ -175,15 +186,15 @@ export async function submitForm(req: Request, res: Response): Promise<void> {
     const lead = await db().lead.create({
       data: {
         organizationId: form.organizationId,
-        name: String(name).trim(),
-        email: email ? String(email).trim() : null,
-        phone: phone ? String(phone).trim() : null,
-        company: company ? String(company).trim() : null,
-        city: city ? String(city).trim() : null,
+        name: clip(name, 200) || "Unknown",
+        email: clip(email, 254) || null,
+        phone: clip(phone, 30) || null,
+        company: clip(company, 200) || null,
+        city: clip(city, 100) || null,
         source: form.defaultSource || "WEBSITE",
         campaignId: form.defaultCampaignId || null,
         assignedToId: form.assignToId || null,
-        notes: notes || null,
+        notes: notes ? notes.slice(0, 10000) : null,
         status: "NEW",
       },
     });
@@ -194,7 +205,7 @@ export async function submitForm(req: Request, res: Response): Promise<void> {
         formId: form.id,
         data,
         ipAddress: (req.headers["x-forwarded-for"] as string)?.split(",")[0] || req.socket.remoteAddress || null,
-        userAgent: req.headers["user-agent"] || null,
+        userAgent: req.headers["user-agent"]?.slice(0, 500) || null,
         leadId: lead.id,
       },
     });

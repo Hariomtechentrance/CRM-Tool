@@ -407,15 +407,27 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
   // first. A ref keeps the outside-click handler on the latest values.
   const latest = useRef({ customText, selected, onChange, onCustomAdded, options });
   useLayoutEffect(() => { latest.current = { customText, selected, onChange, onCustomAdded, options }; });
-  function addCustom() {
+  // explicit = Add button / Enter. Otherwise (box left, list closed) the text
+  // might just be a search ("eti" while looking for ETIOS): it's then only
+  // added if nothing in the list contains it.
+  function addCustom(explicit = false) {
     const { customText: raw, selected: sel, onChange: change, onCustomAdded: added, options: opts } = latest.current;
-    const t = raw.trim();
-    latest.current.customText = "";
-    setCustomText("");
-    if (!t || has(sel, t)) return;
-    const listed = opts.find(o => same(o, t));
-    change([...sel, listed ?? t].join(", "));
-    if (!listed) added?.(t);
+    // The field is a comma-separated list, so "Dezire, Vento" is two names.
+    let next = sel;
+    const searches: string[] = [];
+    for (const t of raw.split(",").map(x => x.trim()).filter(Boolean)) {
+      if (has(next, t)) continue;
+      if (!explicit && !opts.some(o => same(o, t)) && opts.some(o => o.toLowerCase().includes(t.toLowerCase()))) { searches.push(t); continue; }
+      // Already in the list (built-in or saved by the team): pick that one,
+      // nothing new to remember.
+      const listed = opts.find(o => same(o, t));
+      next = [...next, listed ?? t];
+      if (!listed) added?.(t);
+    }
+    // A search is left in the box (still there when the list is reopened).
+    latest.current.customText = searches.join(", ");
+    setCustomText(searches.join(", "));
+    if (next !== sel) change(next.join(", "));
   }
 
   useEffect(() => {
@@ -431,6 +443,8 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
   function toggle(opt: string) {
     const next = has(selected, opt) ? selected.filter(s => !same(s, opt)) : [...selected, opt];
     onChange(next.join(", "));
+    // Picked from a search: show the whole list again.
+    if (customText) { latest.current.customText = ""; setCustomText(""); }
   }
 
   return (
@@ -446,27 +460,48 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
         <div style={{
           position: "absolute", top: "100%", left: 0, right: 0, marginTop: 4, zIndex: 30,
           background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 8,
-          padding: 6, boxShadow: "0 8px 24px rgba(0,0,0,0.25)", maxHeight: 230, overflowY: "auto",
+          padding: 6, boxShadow: "0 8px 24px rgba(0,0,0,0.25)", maxHeight: 260, overflowY: "auto",
         }}>
-          {options.map(o => (
-            <label key={o} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
-              <input type="checkbox" checked={has(selected, o)} onChange={() => toggle(o)} />
-              {o}
-            </label>
-          ))}
-          {selected.filter(s => !has(options, s)).map(custom => (
-            <label key={custom} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
-              <input type="checkbox" checked onChange={() => toggle(custom)} />
-              {custom} <span style={{ color: "var(--text-ghost)", fontSize: 10 }}>(custom)</span>
-            </label>
-          ))}
-          <div style={{ display: "flex", gap: 4, marginTop: 4, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+          {/* Search first: typing a name that's already saved shows it right
+              away to tick, instead of it being typed (and added) again. A
+              name that isn't there is added with Add / Enter and remembered. */}
+          <div style={{ display: "flex", gap: 4, position: "sticky", top: -6, background: "var(--bg-card)", padding: "0 0 6px", marginBottom: 2, borderBottom: "1px solid var(--border)", zIndex: 1 }}>
             <input value={customText} onChange={e => setCustomText(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addCustom(); } }}
-              onBlur={addCustom}
-              placeholder="Other… (type, then Add)" style={{ ...S.inp, flex: 1, fontSize: 11, padding: "5px 8px" }} />
-            <button type="button" onClick={addCustom} style={{ ...S.ghost, padding: "0 8px", fontSize: 11 }}>Add</button>
+              onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); addCustom(true); } }}
+              onBlur={() => addCustom()}
+              placeholder="Search or add new…" style={{ ...S.inp, flex: 1, fontSize: 11, padding: "5px 8px" }} />
+            {/* onMouseDown: keep focus in the box, so its blur doesn't run first. */}
+            <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => addCustom(true)} style={{ ...S.ghost, padding: "0 8px", fontSize: 11 }}>Add</button>
           </div>
+          {(() => {
+            const q = customText.trim().toLowerCase();
+            const shown = (list: readonly string[]) => (q ? list.filter(o => o.toLowerCase().includes(q)) : list);
+            const listed = shown(options);
+            const customs = shown(selected.filter(sv => !has(options, sv)));
+            const exact = q && [...options, ...selected].some(o => o.toLowerCase() === q);
+            return (
+              <>
+                {listed.map(o => (
+                  <label key={o} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
+                    <input type="checkbox" checked={has(selected, o)} onChange={() => toggle(o)} />
+                    {o}
+                  </label>
+                ))}
+                {customs.map(custom => (
+                  <label key={custom} style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", fontSize: 12, color: "var(--text-secondary)", cursor: "pointer", borderRadius: 5 }}>
+                    <input type="checkbox" checked onChange={() => toggle(custom)} />
+                    {custom} <span style={{ color: "var(--text-ghost)", fontSize: 10 }}>(custom)</span>
+                  </label>
+                ))}
+                {q && !exact && (
+                  <div style={{ padding: "6px", fontSize: 11, color: "var(--text-ghost)" }}>
+                    {listed.length + customs.length ? "Not the one? " : "Not in the list yet. "}
+                    Press <b>Add</b> to save “{customText.trim()}”, it will be in this list next time.
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </div>
       )}
     </div>
@@ -474,16 +509,23 @@ function MultiCatalogSelect({ value, onChange, options, placeholder = "Select…
 }
 
 // ═══════════════════════════════════════════════════════════════
-// The org's own makes / models / variants — anything typed in by hand is
-// remembered (Organization.carsCustomCatalog) and offered in the lists from
-// then on, for everyone in the org (Shreya Cars #12). Loaded once per org
-// and shared by every form on the page.
+// The org's own makes / models / variants / fuel types / transmissions /
+// insurers — anything typed in by hand is remembered
+// (Organization.carsCustomCatalog) and offered in the lists from then on, for
+// everyone in the org (Shreya Cars #12). Shared by every form on the page and
+// re-read when a form opens (at most every 30 s), so a name a colleague just
+// added shows up without reloading the page.
 // ═══════════════════════════════════════════════════════════════
-type CustomCatalog = { makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]> };
-const EMPTY_CATALOG: CustomCatalog = { makes: [], models: {}, variants: {} };
+type CustomKind = "make" | "model" | "variant" | "fuel" | "transmission" | "insurer";
+type CustomCatalog = {
+  makes: string[]; models: Record<string, string[]>; variants: Record<string, string[]>;
+  fuels: string[]; transmissions: string[]; insurers: string[];
+};
+const EMPTY_CATALOG: CustomCatalog = { makes: [], models: {}, variants: {}, fuels: [], transmissions: [], insurers: [] };
 const ANY_PARENT = "*";
+const CATALOG_REFRESH_MS = 30_000;
 const customCatalogStore = {
-  orgId: "" as string, data: EMPTY_CATALOG, loading: null as Promise<void> | null,
+  orgId: "" as string, data: EMPTY_CATALOG, loading: null as Promise<void> | null, loadedAt: 0,
   listeners: new Set<() => void>(),
   set(c: CustomCatalog) { this.data = c; this.listeners.forEach(l => l()); },
   subscribe(l: () => void) { customCatalogStore.listeners.add(l); return () => { customCatalogStore.listeners.delete(l); }; },
@@ -494,34 +536,56 @@ function useCustomCatalog(): CustomCatalog {
   const data = useSyncExternalStore(customCatalogStore.subscribe, customCatalogStore.snapshot);
   useEffect(() => {
     const store = customCatalogStore;
-    if (store.orgId !== orgId) { store.orgId = orgId; store.loading = null; store.set(EMPTY_CATALOG); }
-    if (!store.loading) {
+    if (store.orgId !== orgId) { store.orgId = orgId; store.loading = null; store.loadedAt = 0; store.set(EMPTY_CATALOG); }
+    if (!store.loading || Date.now() - store.loadedAt > CATALOG_REFRESH_MS) {
+      store.loadedAt = Date.now();
       store.loading = api.get("/cars/custom-catalog")
         .then(r => { if (store.orgId === orgId) store.set({ ...EMPTY_CATALOG, ...(r.data.data ?? {}) }); })
-        .catch(() => { store.loading = null; });
+        .catch(() => { store.loading = null; store.loadedAt = 0; });
     }
   }, [orgId]);
   return customCatalogStore.orgId === orgId ? data : EMPTY_CATALOG;
 }
-function rememberCustom(kind: "make" | "model" | "variant", value: string, parent?: string) {
+function rememberCustom(kind: CustomKind, value: string, parent?: string) {
   const v = value.trim();
   if (!v || v === CATALOG_OTHER) return;
   api.post("/cars/custom-catalog", { kind, value: v, ...(parent ? { parent } : {}) })
-    .then(r => customCatalogStore.set({ ...EMPTY_CATALOG, ...(r.data.data ?? {}) }))
+    .then(r => { customCatalogStore.loadedAt = Date.now(); customCatalogStore.set({ ...EMPTY_CATALOG, ...(r.data.data ?? {}) }); })
     .catch(() => {});
 }
-// Built-in list + the org's own entries, without case-only duplicates.
+// One saved entry may hold several names ("DEZIRE,VENTO,RAPID" from before
+// names were split on save): offer each one on its own.
+const splitNames = (list: readonly string[]) => list.flatMap(e => e.split(",")).map(e => e.trim()).filter(Boolean);
+// Built-in list + the org's own entries (A–Z), without case-only duplicates.
 function mergeOptions(base: readonly string[], extra: readonly string[]): string[] {
   const out = [...base];
-  for (const e of extra) if (!out.some(o => o.toLowerCase() === e.toLowerCase())) out.push(e);
+  const added = splitNames(extra).sort((a, b) => a.localeCompare(b));
+  for (const e of added) if (!out.some(o => o.toLowerCase() === e.toLowerCase())) out.push(e);
   return out;
 }
-const customModelsFor = (c: CustomCatalog, makes: string[]) =>
-  [...makes.flatMap(m => c.models[m.toUpperCase()] ?? []), ...(c.models[ANY_PARENT] ?? [])];
-const customVariantsFor = (c: CustomCatalog, models: string[]) =>
-  [...models.flatMap(m => c.variants[m.toUpperCase()] ?? []), ...(c.variants[ANY_PARENT] ?? [])];
+// Saved models for the chosen make(s), plus ones saved without a make. With
+// no make chosen yet, every saved model is offered: the list used to be empty
+// then, so salespeople typed the same model again every time.
+const customModelsFor = (c: CustomCatalog, makes: string[]) => makes.length
+  ? [...makes.flatMap(m => c.models[m.toUpperCase()] ?? []), ...(c.models[ANY_PARENT] ?? [])]
+  : Object.values(c.models).flat();
+const customVariantsFor = (c: CustomCatalog, models: string[]) => models.length
+  ? [...models.flatMap(m => c.variants[m.toUpperCase()] ?? []), ...(c.variants[ANY_PARENT] ?? [])]
+  : Object.values(c.variants).flat();
 // A typed model is filed under its make when exactly one is picked.
 const singleParent = (list: string[]) => (list.length === 1 ? list[0] : undefined);
+
+// Fuel type / transmission multi-selects: the built-in list plus whatever the
+// team has added, and anything new typed here is remembered for next time.
+function RememberingMultiSelect({ kind, base, value, onChange, placeholder }: {
+  kind: "fuel" | "transmission"; base: readonly string[];
+  value: string; onChange: (v: string) => void; placeholder?: string;
+}) {
+  const custom = useCustomCatalog();
+  const options = mergeOptions(base, kind === "fuel" ? custom.fuels : custom.transmissions);
+  return <MultiCatalogSelect value={value} onChange={onChange} options={options} placeholder={placeholder}
+    onCustomAdded={v => rememberCustom(kind, v)} />;
+}
 
 // Cascading Make -> Model -> Variant. Changing Make clears Model+Variant;
 // changing Model clears Variant — never leaves a stale combination selected.
@@ -531,8 +595,8 @@ function MakeModelVariantFields({ make, model, variant, required = true, onChang
 }) {
   const custom = useCustomCatalog();
   const makes = mergeOptions(VEHICLE_MAKES, custom.makes);
-  const models = mergeOptions(modelsForMake(make), make ? customModelsFor(custom, [make]) : []);
-  const variants = mergeOptions(variantsForModel(make, model), model ? customVariantsFor(custom, [model]) : []);
+  const models = mergeOptions(modelsForMake(make), customModelsFor(custom, make ? [make] : []));
+  const variants = mergeOptions(variantsForModel(make, model), customVariantsFor(custom, model ? [model] : []));
   return (
     <>
       <div>
@@ -589,12 +653,13 @@ interface InsuranceFormState {
   nextFollowUpDate: string;
 }
 function InsuranceFields({ value, onChange }: { value: InsuranceFormState; onChange: (v: InsuranceFormState) => void }) {
+  const custom = useCustomCatalog();
   return (
     <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
       <div className="col-span-2 sm:col-span-1">
         <label style={S.label}>Provider *</label>
-        <CatalogSelect value={value.provider} options={INSURANCE_PROVIDERS} placeholder="Select provider…"
-          onChange={v => onChange({ ...value, provider: v })} />
+        <CatalogSelect value={value.provider} options={mergeOptions(INSURANCE_PROVIDERS, custom.insurers)} placeholder="Select provider…"
+          onChange={v => onChange({ ...value, provider: v })} onCustomAdded={v => rememberCustom("insurer", v)} />
       </div>
       <div><label style={S.label}>Policy No.</label><input style={{ ...S.inp, width: "100%" }} value={value.policyNumber} onChange={e => onChange({ ...value, policyNumber: e.target.value })} /></div>
       <div>
@@ -1079,7 +1144,7 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
           </div>
           <div>
             <label style={S.label}>Fuel Type</label>
-            <MultiCatalogSelect value={form.fuelType} options={LEAD_FUEL_TYPES} placeholder="Select fuel type(s)…"
+            <RememberingMultiSelect kind="fuel" value={form.fuelType} base={LEAD_FUEL_TYPES} placeholder="Select fuel type(s)…"
               onChange={v => setForm({ ...form, fuelType: v })} />
           </div>
           <div>
@@ -1293,14 +1358,14 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
               {showField(form.fuelPreferences) && (
                 <div>
                   <label style={S.label}>Fuel Preferences</label>
-                  <MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel types…"
+                  <RememberingMultiSelect kind="fuel" value={form.fuelPreferences} base={FUEL_TYPES} placeholder="Select fuel types…"
                     onChange={v => setForm({ ...form, fuelPreferences: v })} />
                 </div>
               )}
               {showField(form.transmissionPreferences) && (
                 <div>
                   <label style={S.label}>Transmission Preferences</label>
-                  <MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission types…"
+                  <RememberingMultiSelect kind="transmission" value={form.transmissionPreferences} base={TRANSMISSION_TYPES} placeholder="Select transmission types…"
                     onChange={v => setForm({ ...form, transmissionPreferences: v })} />
                 </div>
               )}
@@ -1327,13 +1392,18 @@ export function LeadModal({ lead, defaultLeadType, seedValues, onClose, onSaved,
                       onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { make: v, model: "" } : r))}
                       onCustomAdded={v => rememberCustom("make", v)} />
                     <div className="flex gap-1">
-                      {modelsForMake(ev.make).length > 0 ? (
-                        <CatalogSelect value={ev.model} options={modelsForMake(ev.make)} placeholder="Select model…"
-                          onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: v } : r))} />
-                      ) : (
-                        <input style={{ ...S.inp, width: "100%" }} placeholder="Type model…" value={ev.model}
-                          onChange={e => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: e.target.value } : r))} />
-                      )}
+                      {(() => {
+                        const evModels = mergeOptions(modelsForMake(ev.make), customModelsFor(customCatalog, ev.make ? [ev.make] : []));
+                        return evModels.length > 0 ? (
+                          <CatalogSelect value={ev.model} options={evModels} placeholder="Select model…"
+                            onChange={v => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: v } : r))}
+                            onCustomAdded={v => rememberCustom("model", v, ev.make || undefined)} />
+                        ) : (
+                          <input style={{ ...S.inp, width: "100%" }} placeholder="Type model…" value={ev.model}
+                            onChange={e => setExtraVehicles(prev => prev.map((r, idx) => idx === i ? { ...r, model: e.target.value } : r))}
+                            onBlur={() => rememberCustom("model", ev.model, ev.make || undefined)} />
+                        );
+                      })()}
                       <button type="button" onClick={() => setExtraVehicles(prev => prev.filter((_, idx) => idx !== i))}
                         style={{ ...S.ghost, padding: "0 10px", flexShrink: 0 }}>✕</button>
                     </div>
@@ -2326,8 +2396,8 @@ function ConvertModal({ lead, onClose, onConverted }: { lead: CarLead; onClose: 
           <div><label style={S.label}>Chassis No.</label><input style={{ ...S.inp, width: "100%" }} value={v.chassisNo} onChange={e => setV({ ...v, chassisNo: e.target.value })} /></div>
           <div><label style={S.label}>Color</label><input style={{ ...S.inp, width: "100%" }} value={v.color} onChange={e => setV({ ...v, color: e.target.value })} /></div>
           <div><label style={S.label}>Odometer (km)</label><input type="number" style={{ ...S.inp, width: "100%" }} value={v.odometer} onChange={e => setV({ ...v, odometer: e.target.value })} /></div>
-          <div><label style={S.label}>Fuel Type</label><MultiCatalogSelect value={v.fuelType} options={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={fuelType => setV({ ...v, fuelType })} /></div>
-          <div><label style={S.label}>Transmission</label><MultiCatalogSelect value={v.transmission} options={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={transmission => setV({ ...v, transmission })} /></div>
+          <div><label style={S.label}>Fuel Type</label><RememberingMultiSelect kind="fuel" value={v.fuelType} base={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={fuelType => setV({ ...v, fuelType })} /></div>
+          <div><label style={S.label}>Transmission</label><RememberingMultiSelect kind="transmission" value={v.transmission} base={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={transmission => setV({ ...v, transmission })} /></div>
           <div><label style={S.label}>Sale Price (₹)</label><input type="number" style={{ ...S.inp, width: "100%" }} value={v.salePrice} onChange={e => setV({ ...v, salePrice: e.target.value })} /></div>
           <div><label style={S.label}>Customer Name</label><input style={{ ...S.inp, width: "100%" }} value={v.ownerName} onChange={e => setV({ ...v, ownerName: sanitizeAlpha(e.target.value) })} /></div>
           <div><label style={S.label}>Customer Phone</label><input style={{ ...S.inp, width: "100%" }} inputMode="numeric" value={v.ownerPhone} onChange={e => setV({ ...v, ownerPhone: sanitizeDigits10(e.target.value) })} /></div>
@@ -2509,8 +2579,8 @@ function PreOrderModal({ lead, onClose, onSaved }: { lead: CarLead | null; onClo
           <div><label style={S.label}>Make</label><MultiCatalogSelect value={form.interestedMake} options={makeOptions} placeholder="Select make(s)…" onChange={v => setForm(f => ({ ...f, interestedMake: v }))} onCustomAdded={v => rememberCustom("make", v)} /></div>
           <div><label style={S.label}>Model</label><MultiCatalogSelect value={form.interestedModel} options={modelOptions} placeholder="Select model(s)…" onChange={v => setForm(f => ({ ...f, interestedModel: v }))} onCustomAdded={v => rememberCustom("model", v, singleParent(selectedMakes))} /></div>
           <div><label style={S.label}>Variant</label><MultiCatalogSelect value={form.variant} options={variantOptions} placeholder="Select variant(s)…" onChange={v => setForm(f => ({ ...f, variant: v }))} onCustomAdded={v => rememberCustom("variant", v, singleParent(selectedModels))} /></div>
-          <div><label style={S.label}>Fuel Type</label><MultiCatalogSelect value={form.fuelPreferences} options={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={v => setForm({ ...form, fuelPreferences: v })} /></div>
-          <div><label style={S.label}>Transmission</label><MultiCatalogSelect value={form.transmissionPreferences} options={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={v => setForm({ ...form, transmissionPreferences: v })} /></div>
+          <div><label style={S.label}>Fuel Type</label><RememberingMultiSelect kind="fuel" value={form.fuelPreferences} base={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={v => setForm({ ...form, fuelPreferences: v })} /></div>
+          <div><label style={S.label}>Transmission</label><RememberingMultiSelect kind="transmission" value={form.transmissionPreferences} base={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={v => setForm({ ...form, transmissionPreferences: v })} /></div>
           <div><label style={S.label}>Color Preference</label><input style={{ ...S.inp, width: "100%" }} value={form.colorPreference} onChange={e => setForm({ ...form, colorPreference: e.target.value })} /></div>
           <div><label style={S.label}>Mfg Year From</label><input type="number" style={{ ...S.inp, width: "100%" }} value={form.preferredYearFrom} onChange={e => setForm({ ...form, preferredYearFrom: e.target.value })} /></div>
           <div><label style={S.label}>Mfg Year To</label><input type="number" style={{ ...S.inp, width: "100%" }} value={form.preferredYearTo} onChange={e => setForm({ ...form, preferredYearTo: e.target.value })} /></div>
@@ -2654,8 +2724,8 @@ function AddVehicleModal({ employees, lead, vehicle, onClose, onSaved }: { emplo
           <div><label style={S.label}>Engine No.</label><input style={{ ...S.inp, width: "100%" }} value={v.engineNo} onChange={e => setV({ ...v, engineNo: e.target.value })} /></div>
           <div><label style={S.label}>Color</label><input style={{ ...S.inp, width: "100%" }} value={v.color} onChange={e => setV({ ...v, color: e.target.value })} /></div>
           <div><label style={S.label}>Odometer (km)</label><input type="number" style={{ ...S.inp, width: "100%" }} value={v.odometer} onChange={e => setV({ ...v, odometer: e.target.value })} /></div>
-          <div><label style={S.label}>Fuel Type</label><MultiCatalogSelect value={v.fuelType} options={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={fuelType => setV({ ...v, fuelType })} /></div>
-          <div><label style={S.label}>Transmission</label><MultiCatalogSelect value={v.transmission} options={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={transmission => setV({ ...v, transmission })} /></div>
+          <div><label style={S.label}>Fuel Type</label><RememberingMultiSelect kind="fuel" value={v.fuelType} base={FUEL_TYPES} placeholder="Select fuel type(s)…" onChange={fuelType => setV({ ...v, fuelType })} /></div>
+          <div><label style={S.label}>Transmission</label><RememberingMultiSelect kind="transmission" value={v.transmission} base={TRANSMISSION_TYPES} placeholder="Select transmission(s)…" onChange={transmission => setV({ ...v, transmission })} /></div>
         </div>
 
         <p style={{ fontSize: 11, fontWeight: 700, color: "var(--text-ghost)", textTransform: "uppercase", letterSpacing: "0.05em", margin: "0 0 8px" }}>Purchase (who you bought it from)</p>
@@ -3437,6 +3507,12 @@ export default function CarsPage() {
   const [warrantyVehicles, setWarrantyVehicles] = useState<Vehicle[]>([]);
   const [warrantyTotals, setWarrantyTotals] = useState({ total: 0, truncated: false });
   const [stats, setStats] = useState<any>(null);
+  // searchInput is what's in the box; search is the settled value the lists
+  // are fetched with (see the debounce effect below). Searching straight off
+  // the input fired a full reload per keystroke — on Vehicles & Insurance
+  // that was 5 API calls each, ~50 for one registration number, and a slow
+  // early response could land after a later one and show the wrong results.
+  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [leadOriginFilter, setLeadOriginFilter] = useState(""); // Vehicles & Insurance tab: BUYER | SELLER | DIRECT
@@ -3754,7 +3830,21 @@ export default function CarsPage() {
   // page 1 a moment later) — compare against the previous call's filter
   // signature and override `page` for just this one fetch when it differs.
   const prevLeadsFilterSig = useRef("");
+  // Every load gets a sequence number; a response from a load that has since
+  // been superseded (typing, quick tab switches) is dropped instead of
+  // overwriting the newer one.
+  const loadSeq = useRef(0);
+  // listOnlyRef: set when only the list's own filters (search, status,
+  // page…) changed. The tiles/side panels (stats, sales, insurance due) don't
+  // depend on those, so they're kept as they are instead of refetched — as
+  // long as the last set that was actually shown was fetched for the same
+  // tab and parameters (prevAuxSig). Saves, imports etc. call load() directly
+  // and always refresh everything.
+  const listOnlyRef = useRef(false);
+  const prevAuxSig = useRef("");
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const stale = () => seq !== loadSeq.current;
     setLoading(true);
     try {
       // The stats tiles (Buyer/Seller/Vehicle counts) only render on these
@@ -3778,7 +3868,10 @@ export default function CarsPage() {
       // Salesperson filter: the tiles count the chosen person's leads too,
       // so the Owner can check one salesperson's Hot/Warm/Cold at a glance.
       if ((tab === "leads" || tab === "sellerleads") && assignedToFilter) statsParams.set("assignedToId", assignedToFilter);
-      const statsPromise = needsStats ? api.get(`/cars/stats?${statsParams}`) : Promise.resolve(null);
+      const auxSig = `${tab}|${statsParams}|${salesPeriod}|${insuranceFrom}|${insuranceTo}`;
+      const reuseAux = listOnlyRef.current && auxSig === prevAuxSig.current;
+      listOnlyRef.current = false;
+      const statsPromise = needsStats && !reuseAux ? api.get(`/cars/stats?${statsParams}`) : Promise.resolve(null);
 
       if (tab === "leads" || tab === "sellerleads") {
         const filterSig = `${tab}|${search}|${statusFilter}|${leadStageFilter}|${assignedToFilter}|${notContactedFilter}|${contactedFilter}|${notContactedSince}|${dateParams}`;
@@ -3795,6 +3888,7 @@ export default function CarsPage() {
         params.set("page", String(page));
         params.set("limit", String(LEADS_PAGE_SIZE));
         const [statsRes, r] = await Promise.all([statsPromise, api.get(`/cars/leads?${params}`)]);
+        if (stale()) return;
         if (statsRes) setStats(statsRes.data.data);
         setLeads(r.data.data.leads ?? []);
         setLeadsTotal(r.data.data.total ?? 0);
@@ -3802,6 +3896,7 @@ export default function CarsPage() {
         const params = new URLSearchParams({ leadType: "PRE_ORDER", page: String(preOrdersPage), limit: String(LEADS_PAGE_SIZE) });
         if (search) params.set("search", search);
         const r = await api.get(`/cars/leads?${params}`);
+        if (stale()) return;
         setPreOrders(r.data.data.leads ?? []);
         setPreOrdersTotal(r.data.data.total ?? 0);
       } else if (tab === "vehicles") {
@@ -3812,6 +3907,12 @@ export default function CarsPage() {
         const insParams = new URLSearchParams();
         if (insuranceFrom) insParams.set("from", insuranceFrom);
         if (insuranceTo) insParams.set("to", insuranceTo); else insParams.set("days", "30");
+        if (reuseAux) {
+          // Search/status/origin change: only the vehicle list depends on it.
+          const vr = await api.get(`/cars/vehicles?${params}`);
+          if (stale()) return;
+          setVehicles(vr.data.data.vehicles ?? []);
+        } else {
         const [statsRes, vr, sr, er, fr] = await Promise.all([
           statsPromise,
           api.get(`/cars/vehicles?${params}`),
@@ -3819,6 +3920,7 @@ export default function CarsPage() {
           api.get(`/cars/insurance/expiring?${insParams}`),
           api.get(`/cars/insurance/due-followups`),
         ]);
+        if (stale()) return;
         if (statsRes) setStats(statsRes.data.data);
         setVehicles(vr.data.data.vehicles ?? []);
         setSalesReport(sr.data.data);
@@ -3830,6 +3932,7 @@ export default function CarsPage() {
           truncated: er.data.data.truncated ?? false,
         });
         setInsuranceFollowUps(fr.data.data.policies ?? []);
+        }
       } else if (tab === "followups") {
         // Insurance due-followups is gated to VEHICLES_INSURANCE access —
         // a Buyer/Seller-only user would 403 on it, which previously failed
@@ -3839,6 +3942,7 @@ export default function CarsPage() {
           api.get("/cars/leads?followUp=all&limit=200"),
           canSeeInsurance ? api.get("/cars/insurance/due-followups?followUp=all") : Promise.resolve(null),
         ]);
+        if (stale()) return;
         setFollowUps(lr.data.data.leads ?? []);
         setFollowUpInsurance(ir?.data.data.policies ?? []);
       } else if (tab === "dnd") {
@@ -3848,6 +3952,7 @@ export default function CarsPage() {
           canSeeSeller ? api.get(`/cars/leads?${params}&leadType=SELLER`) : Promise.resolve(null),
           canSeeInsurance ? api.get(`/cars/vehicles?${params}`) : Promise.resolve(null),
         ]);
+        if (stale()) return;
         setDndBuyerLeads(buyerRes?.data.data.leads ?? []);
         setDndBuyerTotal(buyerRes?.data.data.total ?? 0);
         setDndSellerLeads(sellerRes?.data.data.leads ?? []);
@@ -3856,6 +3961,7 @@ export default function CarsPage() {
         setDndVehicleTotal(vehicleRes?.data.data.total ?? 0);
       } else if (tab === "warranty") {
         const [statsRes, r] = await Promise.all([statsPromise, api.get("/cars/warranties")]);
+        if (stale()) return;
         if (statsRes) setStats(statsRes.data.data);
         setWarrantyVehicles(r.data.data.vehicles ?? []);
         setWarrantyTotals({ total: r.data.data.total ?? 0, truncated: r.data.data.truncated ?? false });
@@ -3876,14 +3982,29 @@ export default function CarsPage() {
           api.get(`/cars/stats?${leadStats}`),
           canSeeInsurance ? api.get(`/cars/reports/summary?${summary}`) : Promise.resolve(null),
         ]);
+        if (stale()) return;
         setMonthlyReport(mr.data.data.months ?? []);
         setReportStats(st.data.data);
         setReportSummary(su?.data.data ?? null);
       }
+      // Only now are this tab's tiles/panels on screen for these parameters.
+      prevAuxSig.current = auxSig;
     } catch { /* ignore */ }
-    setLoading(false);
+    if (!stale()) setLoading(false);
   }, [tab, search, statusFilter, leadOriginFilter, leadStageFilter, assignedToFilter, notContactedFilter, contactedFilter, notContactedSince, leadDateMode, leadDateMonth, leadDateFrom, leadDateTo, leadsPage, preOrdersPage, salesPeriod, insuranceFrom, insuranceTo, dndPage, canSeeBuyer, canSeeSeller, canSeeInsurance, reportDateMode, reportMonth, reportFrom, reportTo, reportSection, reportSalesperson]);
 
+  // Debounce: fetch once typing pauses, not on every keystroke.
+  useEffect(() => {
+    const t = setTimeout(() => setSearch(searchInput.trim()), 350);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+  // Declared before the load effect so it runs first in the same commit:
+  // marks a load caused only by list filters (see listOnlyRef).
+  const listFiltersMounted = useRef(false);
+  useEffect(() => {
+    if (!listFiltersMounted.current) { listFiltersMounted.current = true; return; }
+    listOnlyRef.current = true;
+  }, [search, statusFilter, leadOriginFilter, leadStageFilter, contactedFilter, notContactedFilter, leadsPage, preOrdersPage, dndPage]);
   useEffect(() => { load(); }, [load]);
 
   // expiringVehiclesData comes from GET /cars/insurance/expiring — the real
@@ -4013,7 +4134,7 @@ export default function CarsPage() {
       {/* Tabs — only the sections this user has access to */}
       <div className="flex items-center gap-1 mb-4 flex-wrap" style={{ borderBottom: "1px solid var(--border)" }}>
         {VISIBLE_TABS.map(tKey => (
-          <button key={tKey} onClick={() => { setTab(tKey); setStatusFilter(""); setNotContactedFilter(false); setContactedFilter(false); setSearch(""); if (tKey === "dnd") setDndPage(1); }}
+          <button key={tKey} onClick={() => { setTab(tKey); setStatusFilter(""); setNotContactedFilter(false); setContactedFilter(false); setSearch(""); setSearchInput(""); if (tKey === "dnd") setDndPage(1); }}
             style={{ padding: "8px 16px", background: "none", border: "none", borderBottom: tab === tKey ? "2px solid #38bdf8" : "2px solid transparent", color: tab === tKey ? "#38bdf8" : "var(--text-ghost)", fontWeight: 600, fontSize: 13, cursor: "pointer" }}>
             {tKey === "leads" ? "Buyer Leads" : tKey === "sellerleads" ? "Seller Leads" : tKey === "preorder" ? "Pre-order" : tKey === "vehicles" ? "Vehicles & Insurance"
               : tKey === "warranty" ? "Warranty" : tKey === "followups" ? "Follow-ups" : tKey === "dnd" ? "DND" : "Reports"}
@@ -4026,7 +4147,7 @@ export default function CarsPage() {
       <div className="flex items-center gap-3 mb-4 flex-wrap">
         <div className="relative" style={{ maxWidth: 280, flex: 1 }}>
           <Search size={13} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--text-ghost)" }} />
-          <input style={{ ...S.inp, width: "100%", paddingLeft: 30 }} placeholder="Search name, phone, model…" value={search} onChange={e => { setSearch(e.target.value); setPreOrdersPage(1); }} />
+          <input style={{ ...S.inp, width: "100%", paddingLeft: 30 }} placeholder="Search name, phone, model…" value={searchInput} onChange={e => { setSearchInput(e.target.value); setPreOrdersPage(1); }} />
         </div>
       </div>
       )}
@@ -4035,7 +4156,7 @@ export default function CarsPage() {
       <div className="flex items-center gap-3 mb-4 flex-wrap">
         <div className="relative" style={{ maxWidth: 280, flex: 1 }}>
           <Search size={13} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--text-ghost)" }} />
-          <input style={{ ...S.inp, width: "100%", paddingLeft: 30 }} placeholder={tab === "vehicles" ? "Search make, model, reg. no, owner…" : "Search name, phone, model…"} value={search} onChange={e => setSearch(e.target.value)} />
+          <input style={{ ...S.inp, width: "100%", paddingLeft: 30 }} placeholder={tab === "vehicles" ? "Search make, model, reg. no, owner…" : "Search name, phone, model…"} value={searchInput} onChange={e => setSearchInput(e.target.value)} />
         </div>
         <select style={S.inp} value={contactedFilter ? "__CONTACTED__" : notContactedFilter ? "__NOT_CONTACTED__" : leadOriginFilter ? `__ORIGIN_${leadOriginFilter}__` : statusFilter} onChange={e => {
           const val = e.target.value;

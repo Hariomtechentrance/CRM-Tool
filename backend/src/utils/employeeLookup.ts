@@ -1,4 +1,10 @@
 import { prisma } from "../lib/prisma";
+import { apiCache } from "../lib/cache";
+
+// Same short-TTL convention as the module-access cache: this runs on every
+// lead list / stats call for a non-Owner Shreya Cars login. 30 s means a
+// login newly linked to an Employee row sees its leads within half a minute.
+const EMPLOYEE_ID_TTL_MS = 30_000;
 
 /**
  * "Assign To" fields across the app (Lead.assignedToId, CarLead.assignedToId,
@@ -15,10 +21,15 @@ import { prisma } from "../lib/prisma";
  */
 export async function getEmployeeIdForUser(userId: string | undefined, organizationId: string): Promise<string | null> {
   if (!userId) return null;
+  const cacheKey = `empid:${organizationId}:${userId}`;
+  const cached = apiCache.get<string | null>(cacheKey);
+  if (cached !== undefined) return cached;
   const employee =
     await prisma.employee.findFirst({ where: { organizationId, userId, status: "ACTIVE" }, select: { id: true }, orderBy: { createdAt: "desc" } })
     ?? await prisma.employee.findFirst({ where: { organizationId, userId }, select: { id: true }, orderBy: { createdAt: "desc" } });
-  return employee?.id ?? null;
+  const id = employee?.id ?? null;
+  apiCache.set(cacheKey, id, EMPLOYEE_ID_TTL_MS);
+  return id;
 }
 
 /**

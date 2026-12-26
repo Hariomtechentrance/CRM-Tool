@@ -4,6 +4,7 @@ import api from "@/lib/api";
 import { Truck, Plus, Search, X, Check, Clock, Package, ClipboardList } from "lucide-react";
 import { kDecimal } from "@/lib/fieldRules";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   btnPrimary: { background: "linear-gradient(135deg,#f59e0b,#d97706)", border: "none", color: "white", padding: "9px 18px", borderRadius: 8, cursor: "pointer", fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 } as React.CSSProperties,
@@ -52,6 +53,7 @@ export default function SalesPage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [showDispatchModal, setShowDispatchModal] = useState(false);
   const [showSOModal, setShowSOModal] = useState(false);
   const [showShipModal, setShowShipModal] = useState(false);
@@ -65,8 +67,8 @@ export default function SalesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     const [dRes, soRes, shpRes, partyRes] = await Promise.allSettled([
-      api.get(`/goods-entries?direction=OUTWARD&search=${tab === "dispatch" ? search : ""}&limit=200`),
-      api.get(`/sales-orders?search=${tab === "orders" ? search : ""}&limit=100`),
+      api.get(`/goods-entries?direction=OUTWARD&search=${tab === "dispatch" ? encodeURIComponent(searchQ) : ""}&limit=200`),
+      api.get(`/sales-orders?search=${tab === "orders" ? encodeURIComponent(searchQ) : ""}&limit=100`),
       api.get("/sales-orders/shipments?limit=100"),
       api.get("/parties?limit=300"),
     ]);
@@ -75,7 +77,7 @@ export default function SalesPage() {
     if (shpRes.status === "fulfilled") setShipments(shpRes.value.data.data.shipments || []);
     if (partyRes.status === "fulfilled") setParties(partyRes.value.data.data.parties || []);
     setLoading(false);
-  }, [search, tab]);
+  }, [searchQ, tab]);
 
   useEffect(() => { load(); }, [load]);
 

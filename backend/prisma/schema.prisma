@@ -1,10 +1,16 @@
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  // Lets the schema declare pg_trgm below, so `prisma db push` on deploy
+  // creates the extension before the trigram search indexes that need it.
+  previewFeatures = ["postgresqlExtensions"]
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  // pg_trgm: trigram indexes make "contains" searches (ILIKE '%text%') use an
+  // index instead of reading every row — see Vehicle's search indexes.
+  extensions = [pg_trgm]
 }
 
 model User {
@@ -306,6 +312,7 @@ model Organization {
   vehicles                   Vehicle[]
   vehicleInsurances          VehicleInsurance[]
   carHistoricalStats         CarHistoricalStat[]
+  documentCounters           DocumentCounter[]
   carBookings                CarBooking[]
   carDeliveries              CarDelivery[]
   carLeadActivities          CarLeadActivity[]
@@ -608,6 +615,7 @@ model Communication {
   @@index([organizationId])
   @@index([partyId])
   @@index([organizationId, followUpDate])
+  @@index([followUpDate]) // follow-up cron: all orgs, every 5 min
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -795,6 +803,9 @@ model StockTransferItem {
   productId  String
   quantity   Float
   transfer   StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+
+  // Child rows / party pages look rows up by this link.
+  @@index([transferId])
 }
 
 enum StockTransferStatus {
@@ -851,6 +862,7 @@ model PurchaseOrder {
   @@unique([organizationId, poNumber])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([partyId])
 }
 
 model PurchaseOrderItem {
@@ -867,6 +879,9 @@ model PurchaseOrderItem {
 
   purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   product       Product?      @relation(fields: [productId], references: [id])
+
+  // Child rows / party pages look rows up by this link.
+  @@index([purchaseOrderId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -919,6 +934,7 @@ model SalesOrder {
   @@unique([organizationId, soNumber])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([partyId])
 }
 
 model SalesOrderItem {
@@ -938,6 +954,9 @@ model SalesOrderItem {
   salesOrder SalesOrder      @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
   product    Product?        @relation(fields: [productId], references: [id])
   variant    ProductVariant? @relation(fields: [variantId], references: [id])
+
+  // Child rows / party pages look rows up by this link.
+  @@index([salesOrderId])
 }
 
 model Shipment {
@@ -961,6 +980,7 @@ model Shipment {
 
   @@unique([organizationId, shipmentNumber])
   @@index([organizationId])
+  @@index([salesOrderId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1054,6 +1074,9 @@ model InvoiceItem {
   sgstAmount  Float   @default(0)
 
   invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  // Child rows / party pages look rows up by this link.
+  @@index([invoiceId])
 }
 
 model Payment {
@@ -1076,6 +1099,7 @@ model Payment {
 
   @@index([organizationId])
   @@index([invoiceId])
+  @@index([partyId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1145,6 +1169,9 @@ model POSSaleItem {
   sale    POSSale         @relation(fields: [saleId], references: [id], onDelete: Cascade)
   product Product?        @relation(fields: [productId], references: [id])
   variant ProductVariant? @relation(fields: [variantId], references: [id])
+
+  // Child rows / party pages look rows up by this link.
+  @@index([saleId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1595,6 +1622,10 @@ model Lead {
   @@index([organizationId, status])
   @@index([assignedToId])
   @@index([organizationId, nextFollowUpDate])
+  @@index([nextFollowUpDate]) // follow-up cron: all orgs, every 5 min
+  // Import de-duplication looks leads up by phone.
+  @@index([organizationId, phone])
+  @@index([partyId])
 }
 
 model LeadActivity {
@@ -1642,6 +1673,7 @@ model Appointment {
 
   @@index([organizationId])
   @@index([scheduledAt])
+  @@index([remindAt]) // reminder cron: all orgs, every 15 min
   @@index([leadId])
 }
 
@@ -1725,6 +1757,7 @@ model SupportTicket {
   @@unique([organizationId, ticketNumber])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([partyId])
 }
 
 model TicketReply {
@@ -1897,6 +1930,7 @@ model Deal {
 
   @@index([organizationId])
   @@index([organizationId, stage])
+  @@index([partyId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1945,6 +1979,7 @@ model Quotation {
   @@unique([organizationId, quotationNumber])
   @@index([organizationId])
   @@index([organizationId, status])
+  @@index([partyId])
 }
 
 model QuotationItem {
@@ -1965,6 +2000,9 @@ model QuotationItem {
 
   quotation Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
   product   Product?  @relation(fields: [productId], references: [id])
+
+  // Child rows / party pages look rows up by this link.
+  @@index([quotationId])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2069,6 +2107,7 @@ model Notification {
 
   @@index([organizationId, userId])
   @@index([organizationId, isRead])
+  @@index([type, createdAt]) // cron "already alerted?" check
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3331,6 +3370,7 @@ model Prescription {
 
   @@index([organizationId])
   @@index([patientId])
+  @@index([visitId])
 }
 
 model LabReport {
@@ -3743,6 +3783,9 @@ model MenuItemVariant {
   isDefault  Boolean @default(false)
 
   menuItem MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+
+  // Child rows / party pages look rows up by this link.
+  @@index([menuItemId])
 }
 
 model MenuItemAddon {
@@ -3753,6 +3796,9 @@ model MenuItemAddon {
   isRequired Boolean @default(false)
 
   menuItem MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+
+  // Child rows / party pages look rows up by this link.
+  @@index([menuItemId])
 }
 
 // ── KOT (Kitchen Order Ticket) ────────────────────────────────
@@ -4459,6 +4505,19 @@ model Vehicle {
   @@index([organizationId])
   @@index([organizationId, status])
   @@index([organizationId, isDoNotCall])
+  // Vehicles & Insurance list: newest first within the org's (non-)DNC
+  // vehicles. Without it every page load sorted all ~34,000 rows.
+  @@index([organizationId, isDoNotCall, createdAt])
+  // Search box ("make, model, reg. no, owner…"): one trigram index per
+  // searched column, so the 7-way OR of ILIKE '%text%' becomes a few index
+  // lookups instead of a scan of every vehicle (needs pg_trgm, above).
+  @@index([make(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([model(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([registrationNo(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([ownerName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([ownerPhone(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([sellerName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([sellerPhone(ops: raw("gin_trgm_ops"))], type: Gin)
 }
 
 enum InsuranceType {
@@ -4680,4 +4739,34 @@ model TailorOrder {
   @@index([organizationId])
   @@index([organizationId, status])
   @@index([customerId])
+}
+
+// One row per scheduled-job run. Every server process (cluster workers and
+// every Render instance) fires the same cron schedule; the one whose insert
+// of (job, slot) succeeds runs the job, the rest skip it — so scaling out
+// never sends a reminder email twice or generates a recurring invoice twice.
+// slot = the scheduled minute (ISO, UTC). Rows older than 30 days are pruned.
+model CronRun {
+  id        String   @id @default(cuid())
+  job       String
+  slot      String
+  createdAt DateTime @default(now())
+
+  @@unique([job, slot])
+  @@index([createdAt])
+}
+
+// Next document number per organization and kind (invoice INV, PO, ticket,
+// receipt, …). Incremented atomically in the database, so two people saving
+// at the same moment never get the same number. "count of rows + 1" did:
+// one of them failed with a unique-constraint error, and after any deletion
+// every new document of that kind failed. See utils/docNumber.ts.
+model DocumentCounter {
+  organizationId String
+  key            String
+  value          BigInt @default(0)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, key])
 }

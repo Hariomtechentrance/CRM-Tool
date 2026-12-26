@@ -1,3 +1,4 @@
+import { signOAuthState, verifyOAuthState, primaryFrontendUrl } from "../utils/oauthState";
 import { Request, Response } from "express";
 import { google } from "googleapis";
 import axios from "axios";
@@ -100,16 +101,17 @@ export async function gmailAuthUrl(req: AuthRequest, res: Response): Promise<voi
     const url = oAuth2Client.generateAuthUrl({
       access_type: "offline", prompt: "consent",
       scope: ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send", "https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/userinfo.email"],
-      state: req.userId,
+      state: signOAuthState(req.userId!, "gmail"),
     });
     ok(res, { url });
   } catch (e) { serverError(res, e); }
 }
 
 export async function gmailCallback(req: Request, res: Response): Promise<void> {
-  const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
+  const frontendUrl = primaryFrontendUrl();
   try {
-    const { code, state: userId } = req.query as Record<string, string>;
+    const { code, state } = req.query as Record<string, string>;
+    const userId = verifyOAuthState(state, "gmail");
     if (!code || !userId) { res.redirect(`${frontendUrl}/email?error=missing_params`); return; }
 
     const oAuth2Client = getGoogleClient();
@@ -156,7 +158,7 @@ export async function outlookAuthUrl(req: AuthRequest, res: Response): Promise<v
       response_type: "code",
       redirect_uri: getMsRedirectUri(),
       scope: "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read offline_access",
-      state: req.userId!,
+      state: signOAuthState(req.userId!, "outlook"),
       prompt: "select_account",
     });
     ok(res, { url: `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${params}` });
@@ -164,9 +166,10 @@ export async function outlookAuthUrl(req: AuthRequest, res: Response): Promise<v
 }
 
 export async function outlookCallback(req: Request, res: Response): Promise<void> {
-  const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
+  const frontendUrl = primaryFrontendUrl();
   try {
-    const { code, state: userId } = req.query as Record<string, string>;
+    const { code, state } = req.query as Record<string, string>;
+    const userId = verifyOAuthState(state, "outlook");
     if (!code || !userId) { res.redirect(`${frontendUrl}/email?error=missing_params`); return; }
 
     const params = new URLSearchParams({

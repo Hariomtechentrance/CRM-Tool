@@ -1,6 +1,9 @@
 {
   "name": "businessos-backend",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "description": "BusinessOS API server — multi-tenant CRM/ERP backend (Express, Prisma, PostgreSQL)",
   "main": "dist/server.js",
   "scripts": {
@@ -55,7 +58,7 @@
     "morgan": "^1.10.1",
     "multer": "^2.1.1",
     "node-cron": "^4.2.1",
-    "nodemailer": "^8.0.7",
+    "nodemailer": "^11.1.0",
     "prisma": "^5.22.0",
     "qrcode": "^1.5.4",
     "rate-limit-redis": "^4.3.1",

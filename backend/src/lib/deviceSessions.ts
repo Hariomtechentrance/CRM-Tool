@@ -1,8 +1,9 @@
 import { Request, Response } from "express";
 import jwt from "jsonwebtoken";
 import { v4 as uuidv4 } from "uuid";
+import { randomUUID } from "crypto";
 import { prisma } from "./prisma";
-import { apiCache } from "./cache";
+import { cachedLoad, dropCached } from "./cache";
 import { signAccessToken, signRefreshToken, getRefreshExpiryDate } from "./jwt";
 import { setAuthCookies, REFRESH_COOKIE } from "./authCookies";
 import { hashToken } from "../utils/tokenHash";
@@ -94,14 +95,17 @@ export function fillSessionGeo(sessionId: string, ip: string | null | undefined)
  */
 export async function touchSession(sessionId: string, tokenId: string, req: Request): Promise<void> {
   const ip = clientIp(req);
-  const s = await prisma.userSession.findUnique({ where: { id: sessionId }, select: { ipAddress: true } });
-  if (!s) return;
-  const moved = ip !== "unknown" && s.ipAddress !== ip;
-  await prisma.userSession.update({
-    where: { id: sessionId },
-    data: { lastActiveAt: new Date(), tokenId, ...(moved ? { ipAddress: ip, city: null, region: null, country: null } : {}) },
-  });
-  if (moved) fillSessionGeo(sessionId, ip);
+  // Two conditional writes in one round trip instead of read-then-write.
+  const [, moved] = await Promise.all([
+    prisma.userSession.updateMany({ where: { id: sessionId }, data: { lastActiveAt: new Date(), tokenId } }),
+    ip === "unknown"
+      ? Promise.resolve({ count: 0 })
+      : prisma.userSession.updateMany({
+          where: { id: sessionId, OR: [{ ipAddress: null }, { ipAddress: { not: ip } }] },
+          data: { ipAddress: ip, city: null, region: null, country: null },
+        }),
+  ]);
+  if (moved.count > 0) fillSessionGeo(sessionId, ip);
 }
 
 // Browser-generated id (see frontend lib/api.ts). Only a hint for "this is the
@@ -140,37 +144,43 @@ export function sendDeviceLimit(res: Response, devices: DeviceInfo[]): void {
 
 // ── Which devices are signed in right now ────────────────────
 export async function liveSessions(userId: string): Promise<DeviceInfo[]> {
-  const heads = await prisma.refreshToken.findMany({
-    where: { userId, sessionId: { not: null }, replacedById: null, expiresAt: { gt: new Date() } },
-    select: { sessionId: true },
-  });
-  const ids = Array.from(new Set(heads.map((h) => h.sessionId!).filter(Boolean)));
-  if (ids.length === 0) return [];
-  return prisma.userSession.findMany({
-    where: { id: { in: ids }, isActive: true },
-    orderBy: { lastActiveAt: "desc" },
-    select: { id: true, browser: true, os: true, device: true, ipAddress: true, city: true, region: true, country: true, lastActiveAt: true, createdAt: true },
-  });
+  // One query (was two in a row): active sessions that still hold an
+  // unrotated, unexpired refresh token.
+  return prisma.$queryRaw<DeviceInfo[]>`
+    SELECT s.id, s.browser, s.os, s.device, s."ipAddress", s.city, s.region, s.country, s."lastActiveAt", s."createdAt"
+    FROM "UserSession" s
+    WHERE s."userId" = ${userId} AND s."isActive" = true
+      AND EXISTS (
+        SELECT 1 FROM "RefreshToken" t
+        WHERE t."sessionId" = s.id AND t."userId" = ${userId}
+          AND t."replacedById" IS NULL AND t."expiresAt" > NOW()
+      )
+    ORDER BY s."lastActiveAt" DESC`;
 }
 
 // ── Is the session behind an access token still signed in? ──
 // Cached briefly so this isn't a DB hit per request; endSession() drops the
 // cache so a sign-out takes effect on that device's very next request.
 const SESSION_TTL_MS = 15_000;
-export async function isSessionActive(sessionId: string): Promise<boolean> {
-  const key = `sess:${sessionId}`;
-  const hit = apiCache.get<boolean>(key);
-  if (hit !== undefined) return hit;
-  const s = await prisma.userSession.findUnique({ where: { id: sessionId }, select: { isActive: true } });
-  const active = !!s?.isActive;
-  apiCache.set(key, active, SESSION_TTL_MS);
-  return active;
+export function isSessionActive(sessionId: string): Promise<boolean> {
+  return cachedLoad(`sess:${sessionId}`, SESSION_TTL_MS, async () => {
+    const s = await prisma.userSession.findUnique({ where: { id: sessionId }, select: { isActive: true } });
+    return !!s?.isActive;
+  });
 }
 
 export async function endSession(sessionId: string): Promise<void> {
-  await prisma.userSession.updateMany({ where: { id: sessionId, isActive: true }, data: { isActive: false, endedAt: new Date() } });
-  await prisma.refreshToken.deleteMany({ where: { sessionId } });
-  apiCache.del(`sess:${sessionId}`);
+  await endSessions([sessionId]);
+}
+
+// Ends several sessions in one go (both writes run together).
+export async function endSessions(sessionIds: string[]): Promise<void> {
+  if (sessionIds.length === 0) return;
+  await Promise.all([
+    prisma.userSession.updateMany({ where: { id: { in: sessionIds }, isActive: true }, data: { isActive: false, endedAt: new Date() } }),
+    prisma.refreshToken.deleteMany({ where: { sessionId: { in: sessionIds } } }),
+  ]);
+  for (const id of sessionIds) dropCached(`sess:${id}`);
 }
 
 // Ends every device of a user (password change/reset, account disabled).
@@ -188,7 +198,7 @@ export async function endAllSessions(userId: string, exceptSessionId?: string): 
       ? { userId, OR: [{ sessionId: null }, { sessionId: { not: exceptSessionId } }] }
       : { userId },
   });
-  for (const s of sessions) apiCache.del(`sess:${s.id}`);
+  for (const s of sessions) dropCached(`sess:${s.id}`);
   return sessions.length;
 }
 
@@ -222,36 +232,50 @@ export async function startSession(
   const ua = (req.headers["user-agent"] as string) || "";
   const { browser, os, device } = parseUA(ua);
 
-  // Same browser as an earlier session → that session ends now.
-  const sameBrowser = new Set<string>();
+  // Every lookup below is independent, so they share one DB round trip; the
+  // writes then take two more. This was ~10 round trips in a row (≈1.7 s with
+  // the database in another region) on every single login.
+  const ip = clientIp(req);
   const cookieSid = sessionIdFromRefreshCookie(req);
-  if (cookieSid) sameBrowser.add(cookieSid);
-  if (deviceId) {
-    const prev = await prisma.userSession.findMany({ where: { userId: user.id, deviceId, isActive: true }, select: { id: true } });
-    prev.forEach((p) => sameBrowser.add(p.id));
-  }
-  for (const sid of sameBrowser) {
-    const s = await prisma.userSession.findUnique({ where: { id: sid }, select: { userId: true } });
-    if (s?.userId === user.id) await endSession(sid);
-  }
+  const [sameBrowserRows, live, seenBefore] = await Promise.all([
+    // Same browser as an earlier session (same device id, or the refresh
+    // cookie it still holds) → that session ends now. Only this user's own
+    // sessions ever match.
+    cookieSid || deviceId
+      ? prisma.userSession.findMany({
+          where: {
+            userId: user.id,
+            OR: [...(deviceId ? [{ deviceId, isActive: true }] : []), ...(cookieSid ? [{ id: cookieSid }] : [])],
+          },
+          select: { id: true },
+        })
+      : Promise.resolve([] as { id: string }[]),
+    user.isSuperAdmin ? Promise.resolve([] as DeviceInfo[]) : liveSessions(user.id),
+    prisma.userSession.findFirst({ where: { userId: user.id, OR: [{ ipAddress: ip }, ...(deviceId ? [{ deviceId }] : [])] }, select: { id: true } }),
+  ]);
+  const sameBrowser = new Set(sameBrowserRows.map((r) => r.id));
+  if (sameBrowser.size) await endSessions([...sameBrowser]);
 
   if (!user.isSuperAdmin) {
-    const live = await liveSessions(user.id);
-    if (live.length >= MAX_DEVICES) throw new DeviceLimitError(live);
+    // The sessions this login replaces no longer take a slot.
+    const others = live.filter((d) => !sameBrowser.has(d.id));
+    if (others.length >= MAX_DEVICES) throw new DeviceLimitError(others);
   }
 
-  const ip = clientIp(req);
-  const seenBefore = await prisma.userSession.findFirst({ where: { userId: user.id, OR: [{ ipAddress: ip }, ...(deviceId ? [{ deviceId }] : [])] }, select: { id: true } });
-  const session = await prisma.userSession.create({
-    data: { userId: user.id, deviceId, browser, os, device, ipAddress: ip, isActive: true, isCurrent: false, lastActiveAt: new Date() },
-  });
-
+  // Ids are made here so the session and its refresh token can be written at
+  // the same time (nothing links the two rows in the database).
+  const sessionId = randomUUID();
   const tokenId = uuidv4();
-  const refreshToken = signRefreshToken({ userId: user.id, tokenId, sid: session.id });
-  await prisma.refreshToken.create({
-    data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, sessionId: session.id, expiresAt: getRefreshExpiryDate() },
-  });
-  await prisma.userSession.update({ where: { id: session.id }, data: { tokenId } });
+  const refreshToken = signRefreshToken({ userId: user.id, tokenId, sid: sessionId });
+  await Promise.all([
+    prisma.userSession.create({
+      data: { id: sessionId, userId: user.id, deviceId, browser, os, device, ipAddress: ip, isActive: true, isCurrent: false, lastActiveAt: new Date(), tokenId },
+    }),
+    prisma.refreshToken.create({
+      data: { id: tokenId, token: hashToken(refreshToken), userId: user.id, sessionId, expiresAt: getRefreshExpiryDate() },
+    }),
+  ]);
+  const session = { id: sessionId };
   fillSessionGeo(session.id, ip);
 
   const accessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin, sid: session.id });

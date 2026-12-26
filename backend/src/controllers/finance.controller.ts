@@ -1,5 +1,6 @@
 ﻿import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { z } from "zod";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
@@ -34,9 +35,8 @@ const paymentSchema = z.object({
 });
 
 async function generateInvoiceNumber(orgId: string, type: string): Promise<string> {
-  const count = await prisma.invoice.count({ where: { organizationId: orgId, type: type as never } });
-  const prefix = type === "SALES" ? "INV" : type === "PURCHASE" ? "BILL" : type === "CREDIT_NOTE" ? "CN" : "DN";
-  return `${prefix}-${String(count + 1).padStart(5, "0")}`;
+  // Atomic per-org counter (utils/docNumber.ts) — never repeats a number.
+  return nextDocNumber(orgId, SEQ.invoice(type));
 }
 
 function calcItems(items: z.infer<typeof itemSchema>[]) {

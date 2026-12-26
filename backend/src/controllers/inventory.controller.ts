@@ -263,17 +263,26 @@ export async function getInventorySummary(req: OrgRequest, res: Response): Promi
   } catch (e) { serverError(res, e); }
 }
 
+// Bulk import limits: rows per request, rows per INSERT.
+const IMPORT_MAX_ROWS = 5000;
+const IMPORT_BATCH = 500;
+
 export async function bulkImportProducts(req: OrgRequest, res: Response): Promise<void> {
   try {
     const rows: Record<string, string>[] = req.body?.rows;
     if (!Array.isArray(rows) || rows.length === 0) { badRequest(res, "No rows provided"); return; }
 
+    if (rows.length > IMPORT_MAX_ROWS) { badRequest(res, `Max ${IMPORT_MAX_ROWS} rows per import`); return; }
+
     const errors: string[] = [];
     let importedCount = 0;
+    const orgId = req.organizationId!;
+    const stamp = Date.now();
 
+    const prepared: { row: number; data: any }[] = [];
     for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const name = (r["Name"] || r["name"] || "").trim();
+      const r = rows[i] ?? {};
+      const name = String(r["Name"] || r["name"] || "").trim();
       if (!name) { errors.push(`Row ${i + 2}: Name is required`); continue; }
 
       const costPrice = parseFloat(r["Cost Price"] || r["costPrice"] || "0") || 0;
@@ -281,26 +290,57 @@ export async function bulkImportProducts(req: OrgRequest, res: Response): Promis
       const taxRate = parseFloat(r["Tax Rate"] || r["taxRate"] || "0") || 0;
       const reorderLevel = parseFloat(r["Reorder Level"] || r["reorderLevel"] || "0") || 0;
 
+      prepared.push({
+        row: i + 2,
+        data: {
+          organizationId: orgId,
+          name,
+          sku: String(r["SKU"] || r["sku"] || `SKU-${stamp}-${i}`).trim(),
+          description: r["Description"] || r["description"] || null,
+          unit: r["Unit"] || r["unit"] || "PCS",
+          costPrice,
+          sellingPrice,
+          mrp: parseFloat(r["MRP"] || r["mrp"] || "0") || sellingPrice,
+          taxRate,
+          hsnCode: r["HSN Code"] || r["hsnCode"] || null,
+          reorderLevel,
+          barcode: r["Barcode"] || r["barcode"] || null,
+        },
+      });
+    }
+
+    // SKU is unique per organization: find the ones already taken in ONE
+    // query (and repeats inside the sheet) so each such row still gets its
+    // own message, then insert the rest in batches — it was one insert per
+    // row, ~1,000 round trips for a 1,000-row sheet.
+    const skus = [...new Set(prepared.map((p) => p.data.sku))];
+    const taken = new Set(
+      skus.length
+        ? (await prisma.product.findMany({ where: { organizationId: orgId, sku: { in: skus } }, select: { sku: true } })).map((p) => p.sku)
+        : [],
+    );
+    const toCreate: any[] = [];
+    const skuErrors = new Map<number, string>();
+    for (const p of prepared) {
+      if (taken.has(p.data.sku)) { skuErrors.set(p.row, `Row ${p.row}: Failed (SKU may already exist)`); continue; }
+      taken.add(p.data.sku);
+      toCreate.push(p.data);
+    }
+    // Keep the messages in sheet-row order, as before.
+    if (skuErrors.size) {
+      const rowOf = (m: string) => Number(/^Row (\d+)/.exec(m)?.[1] ?? 0);
+      errors.push(...skuErrors.values());
+      errors.sort((a, b) => rowOf(a) - rowOf(b));
+    }
+    for (let i = 0; i < toCreate.length; i += IMPORT_BATCH) {
+      const batch = toCreate.slice(i, i + IMPORT_BATCH);
       try {
-        await prisma.product.create({
-          data: {
-            organizationId: req.organizationId!,
-            name,
-            sku: r["SKU"] || r["sku"] || `SKU-${Date.now()}-${i}`,
-            description: r["Description"] || r["description"] || null,
-            unit: r["Unit"] || r["unit"] || "PCS",
-            costPrice,
-            sellingPrice,
-            mrp: parseFloat(r["MRP"] || r["mrp"] || "0") || sellingPrice,
-            taxRate,
-            hsnCode: r["HSN Code"] || r["hsnCode"] || null,
-            reorderLevel,
-            barcode: r["Barcode"] || r["barcode"] || null,
-          },
-        });
-        importedCount++;
+        // skipDuplicates: a SKU created by someone else meanwhile is skipped, not fatal.
+        const r2 = await prisma.product.createMany({ data: batch, skipDuplicates: true });
+        importedCount += r2.count;
+        if (r2.count < batch.length) errors.push(`${batch.length - r2.count} row(s) skipped: SKU already exists`);
       } catch {
-        errors.push(`Row ${i + 2}: Failed (SKU may already exist)`);
+        errors.push(`${batch.length} row(s) failed to save (invalid data)`);
       }
     }
 

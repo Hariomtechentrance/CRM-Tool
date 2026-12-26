@@ -313,44 +313,56 @@ export async function getCrmStats(req: OrgRequest, res: Response): Promise<void>
   } catch (err) { serverError(res, err); }
 }
 
+// Bulk import limits: rows per request, rows per INSERT.
+const IMPORT_MAX_ROWS = 5000;
+const IMPORT_BATCH = 500;
+
 export async function bulkImportParties(req: OrgRequest, res: Response): Promise<void> {
   try {
     const rows: Record<string, string>[] = req.body?.rows;
     if (!Array.isArray(rows) || rows.length === 0) { badRequest(res, "No rows provided"); return; }
 
+    if (rows.length > IMPORT_MAX_ROWS) { badRequest(res, `Max ${IMPORT_MAX_ROWS} rows per import`); return; }
+
     const errors: string[] = [];
     let created = 0;
     const deployraOrg = await isDeployraOrgId(req.organizationId!);
 
+    const data: any[] = [];
     for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const name = (r["Name"] || r["name"] || "").trim();
+      const r = rows[i] ?? {};
+      const name = String(r["Name"] || r["name"] || "").trim();
       if (!name) { errors.push(`Row ${i + 2}: Name is required`); continue; }
 
-      const rawType = (r["Type"] || r["type"] || "CUSTOMER").trim().toUpperCase();
+      const rawType = String(r["Type"] || r["type"] || "CUSTOMER").trim().toUpperCase();
       // Deployra: Customers only — ignore whatever the sheet's Type column says.
       const type = deployraOrg ? "CUSTOMER" : (["CUSTOMER", "SUPPLIER", "BOTH"].includes(rawType) ? rawType as any : "CUSTOMER");
 
+      data.push({
+        organizationId: req.organizationId!,
+        name,
+        displayName: r["Display Name"] || r["displayName"] || name,
+        type,
+        email: r["Email"] || r["email"] || null,
+        phone: r["Phone"] || r["phone"] || null,
+        mobile: r["Mobile"] || r["mobile"] || null,
+        gstin: r["GSTIN"] || r["gstin"] || null,
+        city: r["City"] || r["city"] || null,
+        state: r["State"] || r["state"] || null,
+        country: r["Country"] || r["country"] || null,
+        notes: r["Notes"] || r["notes"] || null,
+      });
+    }
+
+    // Written in batches (one insert per 500 rows) instead of one insert per
+    // row — a 1,000-row sheet was ~1,000 round trips, past the request
+    // timeout on a far-away database.
+    for (let i = 0; i < data.length; i += IMPORT_BATCH) {
       try {
-        await prisma.party.create({
-          data: {
-            organizationId: req.organizationId!,
-            name,
-            displayName: r["Display Name"] || r["displayName"] || name,
-            type,
-            email: r["Email"] || r["email"] || null,
-            phone: r["Phone"] || r["phone"] || null,
-            mobile: r["Mobile"] || r["mobile"] || null,
-            gstin: r["GSTIN"] || r["gstin"] || null,
-            city: r["City"] || r["city"] || null,
-            state: r["State"] || r["state"] || null,
-            country: r["Country"] || r["country"] || null,
-            notes: r["Notes"] || r["notes"] || null,
-          },
-        });
-        created++;
+        const res2 = await prisma.party.createMany({ data: data.slice(i, i + IMPORT_BATCH) });
+        created += res2.count;
       } catch {
-        errors.push(`Row ${i + 2}: Failed to create (duplicate or invalid data)`);
+        errors.push(`Rows ${i + 2}–${Math.min(i + IMPORT_BATCH, data.length) + 1}: failed to save (invalid data)`);
       }
     }
 

@@ -183,6 +183,11 @@ export async function verifyEmail(req: Request, res: Response): Promise<void> {
   }
 }
 
+// A real cost-12 bcrypt hash of a throwaway string. Unknown / disabled emails
+// are compared against it so they take as long as a wrong password — without
+// it, "no such account" answered ~10x faster and gave away which emails exist.
+const TIMING_DUMMY_HASH = "$2b$12$dk1aRRqBYH.zoeYtt3yAcueFcOPh02xu3pZ8jkJx5DJ1b7Ny7EhmK";
+
 export async function login(req: Request, res: Response): Promise<void> {
   try {
     const parsed = loginSchema.safeParse(req.body);
@@ -191,9 +196,11 @@ export async function login(req: Request, res: Response): Promise<void> {
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const user: any = await withRetry<any>(() => (prisma as any).user.findUnique({ where: { email } }));
-    if (!user || !user.isActive) {
-      if (user) recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: "Account is disabled" });
-      unauthorized(res, "Invalid email or password");
+    if (!user || !user.isActive || !user.password) {
+      await bcrypt.compare(password, TIMING_DUMMY_HASH);
+      if (user) recordLoginEvent(req, { userId: user.id, email: user.email, event: "LOGIN_FAILED", method: "password", detail: user.isActive ? "No password set (Google / phone sign-in only)" : "Account is disabled" });
+      // Same text as a wrong password, so the reply never reveals whether the email exists.
+      unauthorized(res, "Invalid email or password.");
       return;
     }
 
@@ -227,16 +234,18 @@ export async function login(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    // Clear lockout on success
-    await prisma.user.update({ where: { id: user.id }, data: { loginAttempts: 0, lockedUntil: null, lastLoginAt: new Date() } });
-
+    // Clear lockout on success. Runs alongside the session set-up below
+    // (finalizeLogin waits for it) rather than as one more round trip first.
+    const devAutoVerify = !user.isEmailVerified && process.env.NODE_ENV !== "production";
+    const clearLockout = prisma.user.update({
+      where: { id: user.id },
+      data: { loginAttempts: 0, lockedUntil: null, lastLoginAt: new Date(), ...(devAutoVerify ? { isEmailVerified: true, emailVerifyToken: null } : {}) },
+    });
 
     if (!user.isEmailVerified && process.env.NODE_ENV === "production") {
+      await clearLockout;
       unauthorized(res, "Please verify your email before logging in");
       return;
-    }
-    if (!user.isEmailVerified && process.env.NODE_ENV !== "production") {
-      await prisma.user.update({ where: { id: user.id }, data: { isEmailVerified: true, emailVerifyToken: null } });
     }
 
     // ── Two-factor challenge ────────────────────────────────────
@@ -249,12 +258,13 @@ export async function login(req: Request, res: Response): Promise<void> {
         process.env.JWT_ACCESS_SECRET!,
         { expiresIn: "5m", algorithm: "HS256" },
       );
+      await clearLockout;
       writeAuditLog({ userId: user.id, userEmail: user.email, userName: user.name, action: "LOGIN_2FA_CHALLENGE", resource: "User", resourceId: user.id, description: "Password OK — awaiting TOTP", ipAddress: getIp(req as any) });
       ok(res, { requires2FA: true, method: "totp", tempToken: challengeToken });
       return;
     }
 
-    await finalizeLogin(req, res, user, "password");
+    await finalizeLogin(req, res, user, "password", clearLockout);
   } catch (err) { serverError(res, err); }
 }
 
@@ -301,10 +311,17 @@ export async function verify2FALogin(req: Request, res: Response): Promise<void>
 // ── Shared: issue tokens + session + login response ──────────
 // Every way of signing in (password, 2FA, OTP, Google, phone) ends here, so
 // the device limit can't be side-stepped by picking another login method.
-async function finalizeLogin(req: Request, res: Response, user: any, method: LoginMethod): Promise<void> {
+async function finalizeLogin(req: Request, res: Response, user: any, method: LoginMethod, pending?: Promise<unknown>): Promise<void> {
+  // The org list doesn't depend on the new session, so it's read while the
+  // session is being created instead of after it.
+  const membershipsP = prisma.organizationMember.findMany({
+    where: { userId: user.id, isActive: true },
+    include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
+  });
   let session: Awaited<ReturnType<typeof startSession>>;
+  let memberships: Awaited<typeof membershipsP>;
   try {
-    session = await startSession(req, res, user);
+    [session, memberships] = await Promise.all([startSession(req, res, user), membershipsP, pending]);
   } catch (e) {
     if (e instanceof DeviceLimitError) {
       writeAuditLog({ userId: user.id, userEmail: user.email, userName: user.name, action: "LOGIN_DEVICE_LIMIT", resource: "User", resourceId: user.id, description: `Login refused — already signed in on ${e.devices.length} devices`, ipAddress: clientIp(req) });
@@ -314,11 +331,6 @@ async function finalizeLogin(req: Request, res: Response, user: any, method: Log
     }
     throw e;
   }
-
-  const memberships = await prisma.organizationMember.findMany({
-    where: { userId: user.id, isActive: true },
-    include: { organization: { select: { id: true, name: true, slug: true, logo: true, currency: true, country: true, businessType: true, isActive: true, enabledModules: true } } },
-  });
 
   ok(res, {
     accessToken: session.accessToken, refreshToken: session.refreshToken,
@@ -378,13 +390,16 @@ export async function refreshToken(req: Request, res: Response): Promise<void> {
     }
     if (stored.expiresAt < now) { refreshFail(res); return; }
 
-    if (stored.sessionId && !(await isSessionActive(stored.sessionId))) {
+    // Both checks only read, so they run together (one round trip, not two).
+    const [sessionActive, user] = await Promise.all([
+      stored.sessionId ? isSessionActive(stored.sessionId) : Promise.resolve(true),
+      prisma.user.findUnique({ where: { id: stored.userId } }),
+    ]);
+    if (stored.sessionId && !sessionActive) {
       await prisma.refreshToken.deleteMany({ where: { sessionId: stored.sessionId } });
       refreshFail(res, "This device was signed out. Please log in again.");
       return;
     }
-
-    const user = await prisma.user.findUnique({ where: { id: stored.userId } });
     if (!user || !user.isActive) { refreshFail(res, "Account is inactive"); return; }
 
     // The token the browser should have had: itself, or — when an earlier
@@ -441,11 +456,14 @@ export async function refreshToken(req: Request, res: Response): Promise<void> {
     }
     if (!issued) { refreshFail(res, "Please try again."); return; }
 
-    // Keep exactly one previous token per device (the one just replaced).
-    await prisma.refreshToken.deleteMany({
-      where: { sessionId, replacedById: { not: null }, id: { notIn: [head.id, issued.id] } },
-    });
-    await touchSession(sessionId, issued.id, req).catch(() => {});
+    // Keep exactly one previous token per device (the one just replaced), and
+    // record the device as used — independent writes, so together.
+    await Promise.all([
+      prisma.refreshToken.deleteMany({
+        where: { sessionId, replacedById: { not: null }, id: { notIn: [head.id, issued.id] } },
+      }),
+      touchSession(sessionId, issued.id, req).catch(() => {}),
+    ]);
 
     const newAccessToken = signAccessToken({ userId: user.id, email: user.email, isSuperAdmin: user.isSuperAdmin, sid: sessionId });
     setAuthCookies(res, newAccessToken, issued.refreshToken);
@@ -501,11 +519,13 @@ export async function forgotPassword(req: Request, res: Response): Promise<void>
       data: { passwordResetToken: hashToken(resetToken), passwordResetExpiry: expiry },
     });
 
-    await sendEmail({
+    // Not awaited, for the same reason as the sign-in code: the reply must be
+    // identical whether or not the account exists.
+    sendEmail({
       to: user.email,
       subject: "Reset your BusinessOS password",
       html: resetPasswordTemplate(user.name, resetToken),
-    });
+    }).catch((e) => console.error("[forgot-password] email send failed:", e?.message || e));
 
     ok(res, null, "If this email exists, a reset link has been sent.");
   } catch (err) {
@@ -660,7 +680,10 @@ export async function requestLoginOtp(req: Request, res: Response): Promise<void
     // always-on `[email] to=... subject=...` console log.
     if (process.env.NODE_ENV !== "production") console.log(`[login-otp] ${user.email} code=${code}`);
 
-    await sendEmail({ to: user.email, subject: "Your BusinessOS sign-in code", html: loginOtpTemplate(user.name, code) });
+    // Not awaited: a slow or failing mail provider must not change the reply
+    // (a 500 / slower answer only for real accounts would reveal they exist).
+    sendEmail({ to: user.email, subject: "Your BusinessOS sign-in code", html: loginOtpTemplate(user.name, code) })
+      .catch((e) => console.error("[login-otp] email send failed:", e?.message || e));
     generic();
   } catch (err) {
     serverError(res, err);

@@ -10,6 +10,9 @@ import { sendEmail } from "../utils/email";
 import { writeAuditLog, getIp } from "../utils/auditLog";
 import { isStrongPassword } from "./auth.controller";
 
+// Never send password hashes, 2FA secrets or reset tokens back to the client.
+const SAFE_USER_SELECT = { id: true, name: true, email: true, phone: true, isActive: true, isSuperAdmin: true, createdAt: true } as const;
+
 const updateOrgSchema = z.object({
   isActive:       z.boolean().optional(),
   plan:           z.enum(["FREE","PRO","ENTERPRISE","CUSTOM"]).optional(),
@@ -266,7 +269,7 @@ export async function toggleUserActive(req: AuthRequest, res: Response): Promise
     const id = req.params.id as string;
     const user = await prisma.user.findUnique({ where: { id }, select: { isActive: true } });
     if (!user) { res.status(404).json({ success: false, message: "User not found" }); return; }
-    const updated = await prisma.user.update({ where: { id }, data: { isActive: !user.isActive } });
+    const updated = await prisma.user.update({ where: { id }, data: { isActive: !user.isActive }, select: SAFE_USER_SELECT });
     invalidateUserSecState(id);
     ok(res, { user: updated });
   } catch (e) { serverError(res, e); }
@@ -296,7 +299,7 @@ export async function makeSuperAdmin(req: AuthRequest, res: Response): Promise<v
       badRequest(res, "You cannot revoke your own super admin status"); return;
     }
 
-    const updated = await prisma.user.update({ where: { id }, data: { isSuperAdmin: parsed.data.isSuperAdmin } });
+    const updated = await prisma.user.update({ where: { id }, data: { isSuperAdmin: parsed.data.isSuperAdmin }, select: SAFE_USER_SELECT });
     invalidateUserSecState(id);
     ok(res, { user: updated });
   } catch (e) { serverError(res, e); }

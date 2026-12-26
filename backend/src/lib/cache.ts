@@ -56,6 +56,36 @@ class LRUCache {
 // 5 000 entries — ~50 MB worst-case at 10 KB/response
 export const apiCache = new LRUCache(5_000);
 
+// ── Load-through cache with in-flight sharing ─────────────────
+// For the small per-user/per-org lookups that run on every request (login
+// state, device session, org membership, module grants). Two things matter:
+//  1. A page fires 5–12 API calls at once. When the cached entry has expired
+//     they all miss together; without sharing, each runs the same query
+//     (12 identical reads instead of 1, all competing for the DB pool).
+//  2. dropCached() during a load stops that load from writing its (now stale)
+//     answer back, so "deactivate user" / "sign out device" is never undone
+//     by a read that started a moment before.
+const inflight = new Map<string, Promise<unknown>>();
+
+export function cachedLoad<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+  const hit = apiCache.get<T>(key);
+  if (hit !== undefined) return Promise.resolve(hit);
+  const pending = inflight.get(key) as Promise<T> | undefined;
+  if (pending) return pending;
+  const p: Promise<T> = load().then((v) => {
+    // null/undefined (e.g. "no such user") is not cached, same as before.
+    if (inflight.get(key) === p && v !== null && v !== undefined) apiCache.set(key, v, ttlMs);
+    return v;
+  }).finally(() => { if (inflight.get(key) === p) inflight.delete(key); });
+  inflight.set(key, p);
+  return p;
+}
+
+export function dropCached(key: string): void {
+  apiCache.del(key);
+  inflight.delete(key);
+}
+
 // ── Async cache service ───────────────────────────────────────
 // Redis is primary (shared across workers); in-memory LRU is the fallback.
 // Both are always written so a Redis miss never causes a cold LRU lookup.
@@ -94,9 +124,17 @@ class CacheService {
   invalidatePrefix(prefix: string): void {
     apiCache.invalidatePrefix(prefix);
     if (redis?.isReady) {
-      redis.keys(`${prefix}*`)
-        .then((keys) => { if (keys.length) redis!.del(keys).catch(() => {}); })
-        .catch(() => {});
+      // SCAN, not KEYS: KEYS walks every key in one blocking call, which
+      // stalls Redis for all users once it holds many cached pages.
+      const client = redis;
+      void (async () => {
+        const batch: string[] = [];
+        for await (const key of client.scanIterator({ MATCH: `${prefix}*`, COUNT: 500 })) {
+          batch.push(key as string);
+          if (batch.length >= 500) await client.del(batch.splice(0));
+        }
+        if (batch.length) await client.del(batch);
+      })().catch(() => {});
     }
   }
 }

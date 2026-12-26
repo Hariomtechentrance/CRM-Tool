@@ -22,6 +22,40 @@ services:
       - type: rewrite
         source: /*
         destination: /index.html
+    # Security headers for the website itself (the API sets its own in
+    # backend/src/server.ts). Same values must be entered in the Render
+    # dashboard (Static Site → Settings → Headers) if this service isn't
+    # managed from this blueprint. If you add a new third-party script, font,
+    # iframe or API host, add it to the Content-Security-Policy below too.
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com https://www.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://www.google.com; frame-src 'self' blob: https://*.firebaseapp.com https://*.web.app https://www.google.com https://recaptcha.google.com; worker-src 'self'; manifest-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: Permissions-Policy
+        value: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()
+      - path: /*
+        name: Cross-Origin-Opener-Policy
+        value: same-origin-allow-popups
+      # Build output under /assets has a content hash in every filename, so a
+      # changed file always gets a new URL — safe to cache for a year. Without
+      # this every visit re-checked all ~30 JS/CSS files (max-age=0).
+      # index.html keeps the default (always revalidated) so deploys show up.
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
     envVars:
       - key: VITE_API_URL
         sync: false
@@ -46,8 +80,15 @@ services:
         value: production
       - key: WEB_CONCURRENCY
         value: 1
+      # Prisma connections per process. 5 was too few: one Cars stats call
+      # alone runs 5 queries in parallel, so a single page load could hold
+      # the whole pool and every other user's request queued behind it
+      # (pool_timeout 10 s → "Timed out fetching a new connection" errors).
+      # Neon's pooler accepts thousands of client connections, so 20 per
+      # process is safe; raise with instance size. Keep in step with the
+      # Render dashboard if the live service isn't synced from this file.
       - key: DB_POOL_LIMIT
-        value: 5
+        value: 20
       - key: PORT
         value: 10000
       - key: DATABASE_URL
@@ -60,10 +101,11 @@ services:
         value: 15m
       - key: JWT_REFRESH_EXPIRES_IN
         value: 7d
-      # RBAC permission matrix: "false" = report-only (log, don't block).
-      # Flip to "true" after a release cycle of clean RBAC_WOULD_BLOCK logs.
+      # RBAC permission matrix enforced (403 on denial). Prod ran report-only
+      # Sep–Dec 2026 with zero RBAC_WOULD_BLOCK entries, so it was switched on
+      # before the VAPT. Set to "false" only to go back to log-only.
       - key: RBAC_ENFORCE
-        value: "false"
+        value: "true"
       # crm-frontend and flowcrm-backend are separate Render services (different
       # *.onrender.com domains = cross-site), so the auth cookie needs
       # SameSite=None or the browser won't send it on XHR and login fails.

@@ -1,5 +1,7 @@
 ﻿import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
+import { applyStockLines } from "../utils/stockChanges";
 import { OrgRequest } from "../middleware/orgContext";
 import { z } from "zod";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
@@ -171,22 +173,23 @@ export async function createPOSSale(req: OrgRequest, res: Response): Promise<voi
     const data = posSaleSchema.safeParse(req.body);
     if (!data.success) { badRequest(res, "Invalid data", data.error.flatten()); return; }
 
-    const session = await prisma.pOSSession.findFirst({
-      where: { id: data.data.sessionId, organizationId: req.organizationId!, status: "OPEN" },
-    });
+    // Session check, party check and the receipt number are independent —
+    // one round trip instead of three.
+    const [session, ownsParty, receiptNumber] = await Promise.all([
+      prisma.pOSSession.findFirst({
+        where: { id: data.data.sessionId, organizationId: req.organizationId!, status: "OPEN" },
+      }),
+      // Tenant-isolation: an optional linked party must belong to this org.
+      data.data.partyId
+        ? prisma.party.findFirst({ where: { id: data.data.partyId, organizationId: req.organizationId! }, select: { id: true } })
+        : Promise.resolve({ id: "" }),
+      // Next receipt number from the org's atomic counter (count + 1 gave
+      // two cashiers the same receipt number).
+      nextDocNumber(req.organizationId!, SEQ.posReceipt),
+    ]);
     if (!session) { notFound(res, "Open POS session not found"); return; }
+    if (!ownsParty) { notFound(res, "Party not found"); return; }
 
-    // Tenant-isolation: an optional linked party must belong to this org.
-    if (data.data.partyId) {
-      const owns = await prisma.party.findFirst({
-        where: { id: data.data.partyId, organizationId: req.organizationId! },
-        select: { id: true },
-      });
-      if (!owns) { notFound(res, "Party not found"); return; }
-    }
-
-    const count = await prisma.pOSSale.count({ where: { organizationId: req.organizationId! } });
-    const receiptNumber = `RCP-${String(count + 1).padStart(6, "0")}`;
 
     let subtotal = 0, taxAmount = 0;
     const computedItems = data.data.items.map((item) => {
@@ -217,34 +220,25 @@ export async function createPOSSale(req: OrgRequest, res: Response): Promise<voi
       include: { items: true },
     });
 
-    await prisma.pOSSession.update({
-      where: { id: data.data.sessionId },
-      data: { totalSales: { increment: total } },
-    });
-
-    // Deduct stock — only for products that belong to this organization.
-    for (const item of data.data.items) {
-      if (item.productId) {
-        const product = await prisma.product.findFirst({ where: { id: item.productId, organizationId: req.organizationId! } });
-        if (product) {
-          const newStock = Math.max(0, product.currentStock - item.quantity);
-          await prisma.$transaction([
-            prisma.stockMovement.create({
-              data: {
-                organizationId: req.organizationId!,
-                productId: item.productId,
-                type: "SALES_OUT",
-                quantity: item.quantity,
-                balanceAfter: newStock,
-                referenceType: "POSSale",
-                referenceId: sale.id,
-              },
-            }),
-            prisma.product.update({ where: { id: item.productId }, data: { currentStock: newStock } }),
-          ]);
-        }
-      }
-    }
+    // Session total and stock (all lines in one statement — see
+    // applyStockLines) are updated together. Stock is only deducted for
+    // products that belong to this organization, never below 0 (as before).
+    await Promise.all([
+      prisma.pOSSession.update({
+        where: { id: data.data.sessionId },
+        data: { totalSales: { increment: total } },
+      }),
+      applyStockLines(req.organizationId!, data.data.items
+        .filter((item) => item.productId)
+        .map((item) => ({
+          productId: item.productId!,
+          change: -item.quantity,
+          quantity: item.quantity,
+          type: "SALES_OUT" as const,
+          referenceType: "POSSale",
+          referenceId: sale.id,
+        })), true),
+    ]);
 
     created(res, sale);
   } catch (e) { serverError(res, e); }

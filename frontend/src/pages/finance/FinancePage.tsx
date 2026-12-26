@@ -5,6 +5,7 @@ import { generateInvoicePDF } from "@/lib/generatePDF";
 import DocumentsButton from "@/components/DocumentsButton";
 import { kDecimal } from "@/lib/fieldRules";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -52,7 +53,26 @@ function fmtDate(d: string) {
   return new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
 }
 
-function openInvoicePrint(inv: Invoice, org: OrgDetail) {
+// HTML-escape every string in the data that goes into the print window. The
+// window shares this app's origin, so an unescaped invoice note / item / party
+// name like <img onerror=…> would run as script with access to the session.
+function escapeDeep<T>(v: T): T {
+  if (typeof v === "string") {
+    return v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;") as unknown as T;
+  }
+  if (Array.isArray(v)) return v.map(escapeDeep) as unknown as T;
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = escapeDeep(val);
+    return out as T;
+  }
+  return v;
+}
+
+function openInvoicePrint(rawInv: Invoice, rawOrg: OrgDetail) {
+  const inv = escapeDeep(rawInv);
+  const org = escapeDeep(rawOrg);
   const w = window.open("", "_blank");
   if (!w) { alert("Please allow popups for this site to print invoices."); return; }
 
@@ -133,7 +153,7 @@ SALES: "TAX INVOICE", PURCHASE: "PURCHASE BILL", CREDIT_NOTE: "CREDIT NOTE", DEB
   </style>
 </head>
 <body>
-<button class="print-btn no-print" onclick="window.print()">Print / Save PDF</button>
+<button class="print-btn no-print" type="button">Print / Save PDF</button>
 <div class="page">
   <div class="header">
     <div>
@@ -230,6 +250,9 @@ SALES: "TAX INVOICE", PURCHASE: "PURCHASE BILL", CREDIT_NOTE: "CREDIT NOTE", DEB
 
   w.document.write(html);
   w.document.close();
+  // Wired from here rather than an inline onclick="" — the print window
+  // inherits the site's Content-Security-Policy, which blocks inline handlers.
+  w.document.querySelector(".print-btn")?.addEventListener("click", () => w.print());
   w.focus();
 }
 
@@ -242,6 +265,7 @@ export default function FinancePage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [typeFilter, setTypeFilter] = useState("SALES");
   const [showModal, setShowModal] = useState(false);
   const [showPayModal, setShowPayModal] = useState(false);
@@ -257,7 +281,7 @@ export default function FinancePage() {
     try {
       const [sumRes, invRes, payRes, partyRes] = await Promise.all([
         api.get("/finance/summary"),
-        api.get(`/finance?type=${typeFilter}&search=${search}&limit=100`),
+        api.get(`/finance?type=${typeFilter}&search=${encodeURIComponent(searchQ)}&limit=100`),
         api.get("/finance/payments?limit=50"),
         api.get("/parties?limit=200"),
       ]);
@@ -267,7 +291,7 @@ export default function FinancePage() {
       setParties(partyRes.data.data.parties);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, typeFilter]);
+  }, [searchQ, typeFilter]);
 
   useEffect(() => { load(); }, [load]);
 

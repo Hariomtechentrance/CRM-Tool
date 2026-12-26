@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { OrgRequest } from "../middleware/orgContext";
 import { ok, created, notFound, badRequest, serverError } from "../utils/response";
 
@@ -142,8 +143,7 @@ export async function createWorkOrder(req: OrgRequest, res: Response): Promise<v
     if (!bom) { notFound(res, "BOM not found"); return; }
 
     // Auto-generate work order number
-    const count = await (prisma as any).workOrder.count({ where: { organizationId: orgId } });
-    const workOrderNo = `WO-${String(count + 1).padStart(5, "0")}`;
+    const workOrderNo = await nextDocNumber(orgId, SEQ.workOrder);
 
     const wo = await (prisma as any).workOrder.create({
       data: {

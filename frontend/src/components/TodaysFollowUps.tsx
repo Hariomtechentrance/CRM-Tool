@@ -4,6 +4,7 @@ import { PhoneCall, Car, Building2, ArrowUpRight, ShieldAlert } from "lucide-rea
 import { useAuthStore } from "@/stores/authStore";
 import { isWBAOrg, isDeployraOrg } from "@/lib/org";
 import api from "@/lib/api";
+import { hasModuleAccess } from "@/lib/modules";
 
 // "section" replaces the old flat "kind" — Buyer and Seller car leads used to
 // be lumped into one "car" bucket here, which is exactly what crowded out
@@ -64,13 +65,18 @@ export default function TodaysFollowUps() {
   const deployraOrg = isDeployraOrg(activeOrg);
   // WBA/Deployra: leads live inside the CRM module (Marketing is disabled for
   // them), so CRM access earns the same worklist visibility Marketing would.
-  const canSeeMarketing = isOrgAdmin || moduleAccess.includes("MARKETING") || ((wbaOrg || deployraOrg) && moduleAccess.includes("CRM"));
+  // OWNER/ADMIN: moduleAccess equals the org's enabled modules, so an admin
+  // only asks for a section's list when the org actually has that module.
+  // (An isOrgAdmin bypass here fired /leads and /cars calls for modules the
+  // org never enabled — each one a wasted 403 round trip on every dashboard.)
+  const canSeeMarketing = hasModuleAccess(moduleAccess, "MARKETING") || ((wbaOrg || deployraOrg) && hasModuleAccess(moduleAccess, "CRM"));
   // Cars sections are independently grantable (see requireModuleAccess.ts on
   // the backend) — holding the broad legacy "CARS" key still unlocks every
   // section; holding only "CARS.BUYER" unlocks just that one.
-  const canSeeBuyer = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.BUYER");
-  const canSeeSeller = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.SELLER");
-  const canSeeInsurance = isOrgAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.VEHICLES_INSURANCE");
+  const carsForAdmin = isOrgAdmin && hasModuleAccess(moduleAccess, "CARS");
+  const canSeeBuyer = carsForAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.BUYER");
+  const canSeeSeller = carsForAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.SELLER");
+  const canSeeInsurance = carsForAdmin || moduleAccess.includes("CARS") || moduleAccess.includes("CARS.VEHICLES_INSURANCE");
   const canSeeCars = canSeeBuyer || canSeeSeller || canSeeInsurance;
   const leadsPath = (wbaOrg || deployraOrg) ? "/crm" : "/marketing";
   const navigate = useNavigate();

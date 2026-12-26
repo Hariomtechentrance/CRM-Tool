@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams, useLocation } from "react-router-dom";
 import api from "@/lib/api";
 import {
   Heart, Search, User, Calendar, Clipboard, TestTube,
@@ -137,21 +137,26 @@ function UpcomingBanner({ appointments }: { appointments: any[] }) {
 
 export default function PatientPortalPage() {
   const [searchParams] = useSearchParams();
-  const [code, setCode]       = useState(searchParams.get("code") ?? "");
-  const [orgSlug, setOrgSlug] = useState(searchParams.get("orgSlug") ?? "");
+  // Code + phone arrive from the Health Portal Login page via navigation state
+  // (never in the URL, so the phone number doesn't land in history or logs).
+  const navState = (useLocation().state ?? {}) as { code?: string; phone?: string; orgSlug?: string };
+  const [code, setCode]       = useState(navState.code ?? searchParams.get("code") ?? "");
+  const [phone, setPhone]     = useState(navState.phone ?? "");
+  const [orgSlug, setOrgSlug] = useState(navState.orgSlug ?? searchParams.get("orgSlug") ?? "");
   const [loading, setLoading] = useState(false);
   const [patient, setPatient] = useState<any>(null);
   const [error, setError]     = useState("");
 
-  const search = async (overrideCode?: string, overrideSlug?: string) => {
+  const phoneOk = (p: string) => p.replace(/\D/g, "").length >= 10;
+
+  const search = async (overrideCode?: string, overrideSlug?: string, overridePhone?: string) => {
     const c = (overrideCode ?? code).trim().toUpperCase();
     const s = overrideSlug ?? orgSlug;
-    if (!c) return;
+    const p = overridePhone ?? phone;
+    if (!c || !phoneOk(p)) return;
     setLoading(true); setError(""); setPatient(null);
     try {
-      const params = new URLSearchParams({ patientCode: c });
-      if (s) params.set("orgSlug", s);
-      const r = await api.get(`/health/portal?${params.toString()}`);
+      const r = await api.post("/health/portal", { patientCode: c, phone: p, ...(s ? { orgSlug: s } : {}) });
       setPatient(r.data.data);
     } catch (e: any) {
       setError(e?.response?.data?.message || "Patient not found. Please check the code and try again.");
@@ -159,14 +164,10 @@ export default function PatientPortalPage() {
     setLoading(false);
   };
 
-  // Auto-load when navigated with ?code= from Health Portal Login
+  // Auto-load when navigated here from Health Portal Login with code + phone
   useEffect(() => {
-    const urlCode = searchParams.get("code");
-    const urlSlug = searchParams.get("orgSlug");
-    if (urlCode) {
-      setCode(urlCode.toUpperCase());
-      if (urlSlug) setOrgSlug(urlSlug);
-      search(urlCode, urlSlug ?? "");
+    if (navState.code && navState.phone) {
+      search(navState.code, navState.orgSlug ?? searchParams.get("orgSlug") ?? "", navState.phone);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -182,7 +183,7 @@ export default function PatientPortalPage() {
           <Heart size={28} color="white" />
         </div>
         <h1 style={{ fontSize: 28, fontWeight: 800, color: "#e2e8f0", margin: "0 0 8px" }}>Patient Portal</h1>
-        <p style={{ fontSize: 15, color: "#6b7280", margin: 0 }}>Enter your Patient Code to view your medical records, appointments, and prescriptions.</p>
+        <p style={{ fontSize: 15, color: "#6b7280", margin: 0 }}>Enter your Patient Code and registered mobile number to view your medical records, appointments, and prescriptions.</p>
       </div>
 
       {/* Search box */}
@@ -190,15 +191,27 @@ export default function PatientPortalPage() {
         <label style={{ display: "block", fontSize: 12, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 10 }}>
           Your Patient Code
         </label>
-        <div style={{ display: "flex", gap: 12 }}>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
           <input
-            style={S.input}
+            style={{ ...S.input, flex: "1 1 160px" }}
             placeholder="PT-00001"
+            aria-label="Patient code"
             value={code}
             onChange={e => setCode(e.target.value.toUpperCase())}
             onKeyDown={e => e.key === "Enter" && search()}
           />
-          <button onClick={() => search()} disabled={loading || !code.trim()} style={{ ...S.btn, opacity: (loading || !code.trim()) ? 0.6 : 1, cursor: (loading || !code.trim()) ? "not-allowed" : "pointer", whiteSpace: "nowrap" }}>
+          <input
+            style={{ ...S.input, flex: "1 1 160px", textTransform: "none", letterSpacing: "normal" }}
+            placeholder="Registered mobile number"
+            aria-label="Registered mobile number"
+            type="tel"
+            inputMode="numeric"
+            autoComplete="tel"
+            value={phone}
+            onChange={e => setPhone(e.target.value.replace(/[^\d+\s-]/g, "").slice(0, 16))}
+            onKeyDown={e => e.key === "Enter" && search()}
+          />
+          <button onClick={() => search()} disabled={loading || !code.trim() || !phoneOk(phone)} style={{ ...S.btn, opacity: (loading || !code.trim() || !phoneOk(phone)) ? 0.6 : 1, cursor: (loading || !code.trim() || !phoneOk(phone)) ? "not-allowed" : "pointer", whiteSpace: "nowrap" }}>
             <Search size={16} />{loading ? "Searching…" : "View Records"}
           </button>
         </div>
@@ -208,7 +221,7 @@ export default function PatientPortalPage() {
           </div>
         )}
         <p style={{ fontSize: 12, color: "#4b5563", marginTop: 12, marginBottom: 0 }}>
-          Your patient code was given to you during registration (format: PT-XXXXX). Contact the clinic if you don't have it.
+          Your patient code was given to you during registration (format: PT-XXXXX). Enter it with the mobile number you gave the clinic. Contact the clinic if you don't have it.
         </p>
       </div>
 

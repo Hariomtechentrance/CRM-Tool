@@ -15,7 +15,8 @@ import {
 const router = Router();
 
 // ── Public — no auth required ────────────────────────────────
-router.get("/portal", patientPortal);
+// POST with code + registered mobile (see patientPortal). Rate-limited per IP in server.ts.
+router.post("/portal", patientPortal);
 
 // ── All routes below require auth + org context ──────────────
 router.use(authenticate, requireOrgContext);

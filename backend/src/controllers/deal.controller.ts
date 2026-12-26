@@ -37,33 +37,29 @@ export async function listDeals(req: OrgRequest, res: Response): Promise<void> {
 export async function getDealStats(req: OrgRequest, res: Response): Promise<void> {
   try {
     const orgId = req.organizationId!;
-    const [total, won, lost, byStage] = await Promise.all([
-      prisma.deal.count({ where: { organizationId: orgId } }),
-      prisma.deal.count({ where: { organizationId: orgId, stage: "CLOSED_WON" } }),
-      prisma.deal.count({ where: { organizationId: orgId, stage: "CLOSED_LOST" } }),
+    // One breakdown by stage gives every count and sum on the card; only the
+    // probability-weighted forecast needs its own query, done in the
+    // database instead of loading every open deal (7 queries in 4 rounds
+    // before; 2 queries in 1 round now).
+    const [byStage, forecastRows] = await Promise.all([
       prisma.deal.groupBy({
         by: ["stage"],
         where: { organizationId: orgId },
         _count: true,
         _sum: { value: true },
       }),
+      prisma.$queryRaw<{ forecast: number | null }[]>`
+        SELECT SUM(COALESCE(value, 0) * probability / 100.0)::float8 AS forecast
+        FROM "Deal"
+        WHERE "organizationId" = ${orgId} AND stage NOT IN ('CLOSED_WON', 'CLOSED_LOST')`,
     ]);
-
-    const pipeline = await prisma.deal.aggregate({
-      where: { organizationId: orgId, stage: { notIn: ["CLOSED_WON", "CLOSED_LOST"] } },
-      _sum: { value: true },
-    });
-
-    const wonValue = await prisma.deal.aggregate({
-      where: { organizationId: orgId, stage: "CLOSED_WON" },
-      _sum: { value: true },
-    });
-
-    const forecast = await prisma.deal.findMany({
-      where: { organizationId: orgId, stage: { notIn: ["CLOSED_WON", "CLOSED_LOST"] } },
-      select: { value: true, probability: true },
-    });
-    const forecastValue = forecast.reduce((s, d) => s + (d.value || 0) * (d.probability / 100), 0);
+    const closed = new Set(["CLOSED_WON", "CLOSED_LOST"]);
+    const total = byStage.reduce((n, s) => n + s._count, 0);
+    const won = byStage.find((s) => s.stage === "CLOSED_WON")?._count ?? 0;
+    const lost = byStage.find((s) => s.stage === "CLOSED_LOST")?._count ?? 0;
+    const pipeline = { _sum: { value: byStage.filter((s) => !closed.has(s.stage)).reduce((n, s) => n + (s._sum.value || 0), 0) } };
+    const wonValue = { _sum: { value: byStage.find((s) => s.stage === "CLOSED_WON")?._sum.value ?? 0 } };
+    const forecastValue = Number(forecastRows[0]?.forecast ?? 0);
 
     ok(res, {
       total, won, lost,

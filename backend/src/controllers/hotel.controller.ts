@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
 import { AuthRequest } from "../middleware/auth";
 
@@ -9,9 +10,6 @@ function orgId(req: AuthRequest) {
   return (req as any).organizationId as string;
 }
 
-function nextSeq(prefix: string, count: number) {
-  return `${prefix}-${String(count + 1).padStart(5, "0")}`;
-}
 
 async function generateRoomNumbers(org: string, typeName: string, count: number): Promise<string[]> {
   const prefix = (typeName.trim().slice(0, 3).toUpperCase().replace(/[^A-Z]/g, "") || "RM");
@@ -300,8 +298,7 @@ export async function createBooking(req: AuthRequest, res: Response) {
     const advance   = parseFloat(advancePaid || "0");
     const balance   = total - advance;
 
-    const count = await db.hotelBooking.count({ where: { organizationId: org } });
-    const bookingNumber = nextSeq("BKG", count);
+    const bookingNumber = await nextDocNumber(org, SEQ.hotelBooking);
 
     const booking = await db.hotelBooking.create({
       data: {

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useAuthStore } from "@/stores/authStore";
 import { Plus, Users, Calendar, GitBranch, ExternalLink, ChevronRight, Target, Code2, Briefcase, Search, Filter, Share2, Copy, Check, Trash2 } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const API = (import.meta.env.VITE_API_URL as string) || "http://localhost:5000/api";
 
@@ -498,6 +499,7 @@ export default function ITProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [typeFilter, setTypeFilter] = useState("ALL");
   const [showCreate, setShowCreate] = useState(false);
@@ -509,7 +511,7 @@ export default function ITProjectsPage() {
     const params = new URLSearchParams();
     if (statusFilter !== "ALL") params.set("status", statusFilter);
     if (typeFilter !== "ALL") params.set("type", typeFilter);
-    if (search) params.set("search", search);
+    if (searchQ) params.set("search", searchQ);
     const r = await fetch(`${API}/it-projects?${params}`, {
       headers: { "x-organization-id": activeOrg!.id },
       credentials: "include",
@@ -520,8 +522,8 @@ export default function ITProjectsPage() {
 
   useEffect(() => { load(); }, [activeOrg?.id, statusFilter, typeFilter]);
   useEffect(() => {
-    if (search.length === 0 || search.length > 2) load();
-  }, [search]);
+    if (searchQ.length === 0 || searchQ.length > 2) load();
+  }, [searchQ]);
 
   useEffect(() => {
     fetch(`${API}/hr?status=ACTIVE`, {

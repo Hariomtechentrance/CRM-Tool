@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { ok, created, badRequest, notFound, serverError } from "../utils/response";
 import { AuthRequest } from "../middleware/auth";
 
@@ -57,8 +58,7 @@ export async function createVisitor(req: AuthRequest, res: Response) {
     const { name, phone, email, company, purpose, whomToMeet, department, idType, idNumber, vehicleNumber, notes } = req.body;
     if (!name?.trim()) return badRequest(res, "Visitor name is required");
 
-    const count = await db.visitor.count({ where: { organizationId: org } });
-    const badgeNumber = `VIS-${String(count + 1).padStart(5, "0")}`;
+    const badgeNumber = await nextDocNumber(org, SEQ.visitor);
 
     const visitor = await db.visitor.create({
       data: {

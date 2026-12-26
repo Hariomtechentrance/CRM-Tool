@@ -304,11 +304,14 @@ export async function listMessages(req: OrgRequest, res: Response): Promise<void
 const WHATSAPP_APP_SECRET = process.env.WHATSAPP_APP_SECRET;
 const WHATSAPP_VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN;
 if (!WHATSAPP_APP_SECRET || !WHATSAPP_VERIFY_TOKEN) {
-  console.warn("[WA Webhook] WHATSAPP_APP_SECRET / WHATSAPP_VERIFY_TOKEN not set — webhook signature verification is DISABLED. Anyone can POST forged WhatsApp events until these are configured.");
+  console.warn("[WA Webhook] WHATSAPP_APP_SECRET / WHATSAPP_VERIFY_TOKEN not set — the WhatsApp webhook is " + (process.env.NODE_ENV === "production" ? "REJECTING all events" : "accepting UNSIGNED events (dev only)") + " until these are configured.");
 }
 
 function verifyMetaSignature(req: Request): boolean {
-  if (!WHATSAPP_APP_SECRET) return true; // not yet configured — see warning above
+  // Not configured: allowed only in local development. In production an
+  // unsigned webhook would let anyone POST forged WhatsApp events, so it is
+  // refused until WHATSAPP_APP_SECRET is set.
+  if (!WHATSAPP_APP_SECRET) return process.env.NODE_ENV !== "production";
   const header = req.headers["x-hub-signature-256"];
   const rawBody = (req as any).rawBody as Buffer | undefined;
   if (typeof header !== "string" || !rawBody) return false;
@@ -323,7 +326,9 @@ export async function verifyWebhook(req: Request, res: Response): Promise<void> 
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
-  const tokenOk = WHATSAPP_VERIFY_TOKEN ? token === WHATSAPP_VERIFY_TOKEN : !!token;
+  const tokenOk = WHATSAPP_VERIFY_TOKEN
+    ? token === WHATSAPP_VERIFY_TOKEN
+    : process.env.NODE_ENV !== "production" && !!token;
   if (mode === "subscribe" && tokenOk) {
     res.status(200).send(challenge);
     return;

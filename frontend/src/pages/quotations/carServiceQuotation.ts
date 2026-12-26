@@ -152,7 +152,6 @@ export function carServicePrintHtml(q: CarQuotationLike, orgName?: string): stri
     <tr><td colspan="6"><b>Notes / Terms &amp; Conditions:</b></td></tr>
     <tr><td colspan="6" class="notes">${esc([q.notes, q.terms].filter(Boolean).join("\n\n"))}</td></tr>
   </table>
-  <script>window.onload=function(){window.print();}</script>
   </body></html>`;
 }
 

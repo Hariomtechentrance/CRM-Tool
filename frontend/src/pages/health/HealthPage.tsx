@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { kPhone } from "@/lib/fieldRules";
 import { useAuthStore } from "@/stores/authStore";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   page: { padding: "24px 28px", background: "var(--bg-main)", minHeight: "100vh" } as React.CSSProperties,
@@ -236,6 +237,7 @@ export default function HealthPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [selectedPatient, setSelectedPatient] = useState<any>(null);
@@ -264,7 +266,7 @@ export default function HealthPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const q = search ? `?search=${encodeURIComponent(search)}` : "";
+      const q = searchQ ? `?search=${encodeURIComponent(searchQ)}` : "";
       const [pRes, dRes, aRes, vRes, prRes, lRes, sRes] = await Promise.allSettled([
         api.get(`/health/patients${q}`),
         api.get("/health/doctors"),
@@ -284,7 +286,7 @@ export default function HealthPage() {
       setError("");
     } catch (e: any) { setError(e?.response?.data?.message || "Failed to load data."); }
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   useEffect(() => { load(); }, [load]);
 

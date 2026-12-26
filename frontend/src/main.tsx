@@ -6,6 +6,12 @@ import App from './App.tsx'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { useThemeStore } from './stores/themeStore'
 import { registerServiceWorker } from './lib/pushNotifications'
+import { z } from 'zod'
+
+// Zod v4 probes for eval() support with new Function(""), which the site's
+// Content-Security-Policy blocks (and reports as a violation). Jitless mode
+// skips the probe; validation works the same.
+z.config({ jitless: true })
 
 // Register the service worker (offline caching + push notification support).
 // Navigating via a push-notification click posts a message here instead of

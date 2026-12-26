@@ -3,6 +3,7 @@
 // so a slot booked one way is instantly reflected as taken on the other.
 import { Request, Response } from "express";
 import { prisma } from "../lib/prisma";
+import { nextDocNumber, SEQ } from "../utils/docNumber";
 import { ok, created, notFound, badRequest, serverError } from "../utils/response";
 import { sendEmail } from "../utils/email";
 import { computeAvailableSlots } from "../lib/clinicSlots";
@@ -78,11 +79,10 @@ export async function bookAppointment(
 
   let patient = await db().patient.findFirst({ where: { organizationId: orgId, phone: input.phone } });
   if (!patient) {
-    const count = await db().patient.count({ where: { organizationId: orgId } });
     patient = await db().patient.create({
       data: {
         organizationId: orgId,
-        patientCode: `PT-${String(count + 1).padStart(5, "0")}`,
+        patientCode: await nextDocNumber(orgId, SEQ.patient),
         name: input.name.trim(),
         phone: input.phone,
         email: input.email || null,
@@ -90,8 +90,7 @@ export async function bookAppointment(
     });
   }
 
-  const apptCount = await db().healthAppointment.count({ where: { organizationId: orgId } });
-  const appointmentNo = `APT-${String(apptCount + 1).padStart(5, "0")}`;
+  const appointmentNo = await nextDocNumber(orgId, SEQ.appointment);
 
   const appointment = await db().healthAppointment.create({
     data: {

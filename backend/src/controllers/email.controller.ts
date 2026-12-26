@@ -115,7 +115,10 @@ export async function sendEmail(req: OrgRequest, res: Response): Promise<void> {
 export async function deleteEmail(req: OrgRequest, res: Response): Promise<void> {
   try {
     const id = req.params.id as string;
-    await prisma.emailLog.delete({ where: { id } });
+    // Scoped to the caller's organization — a bare delete-by-id let any
+    // signed-in user delete another organization's email log by guessing ids.
+    const { count } = await prisma.emailLog.deleteMany({ where: { id, organizationId: req.organizationId! } });
+    if (!count) { notFound(res, "Email not found"); return; }
     ok(res, null, "Deleted");
   } catch (e) { serverError(res, e); }
 }

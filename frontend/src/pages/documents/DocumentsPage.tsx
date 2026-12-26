@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { FolderOpen, Search, FileText, FileSpreadsheet, File, Image, Download, Trash2, X } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const ENTITY_LABELS: Record<string, string> = {
   PRODUCT: "Inventory", PURCHASE_ORDER: "Purchase", SALES_ORDER: "Sales Orders",
@@ -48,13 +49,14 @@ export default function DocumentsPage() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [entityFilter, setEntityFilter] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const params: Record<string, string> = {};
-      if (search) params.search = search;
+      if (searchQ) params.search = searchQ;
       if (entityFilter) params.entityType = entityFilter;
       const [docsRes, statsRes] = await Promise.all([
         api.get("/documents", { params }),
@@ -64,7 +66,7 @@ export default function DocumentsPage() {
       setStats(statsRes.data.data);
     } catch { /* ignore */ }
     setLoading(false);
-  }, [search, entityFilter]);
+  }, [searchQ, entityFilter]);
 
   useEffect(() => { load(); }, [load]);
 

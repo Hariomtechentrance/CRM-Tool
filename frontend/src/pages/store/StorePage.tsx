@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import api from "@/lib/api";
 import { PackageOpen, Plus, Search, X, Check, Clock, Truck } from "lucide-react";
 import { useTranslation } from 'react-i18next';
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 const S = {
   btn: { background: "linear-gradient(135deg,#10b981,#059669)", border: "none", color: "white", padding: "9px 18px", borderRadius: 8, cursor: "pointer", fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 } as React.CSSProperties,
@@ -39,6 +40,7 @@ export default function StorePage() {
   const [parties, setParties] = useState<Party[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const searchQ = useDebouncedValue(search); // sent to the API once typing pauses
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -47,13 +49,13 @@ export default function StorePage() {
   const load = useCallback(async () => {
     setLoading(true);
     const [eRes, pRes] = await Promise.allSettled([
-      api.get(`/goods-entries?direction=INWARD&search=${search}&limit=200`),
+      api.get(`/goods-entries?direction=INWARD&search=${encodeURIComponent(searchQ)}&limit=200`),
       api.get("/parties?limit=300"),
     ]);
     if (eRes.status === "fulfilled") setEntries(eRes.value.data.data || []);
     if (pRes.status === "fulfilled") setParties(pRes.value.data.data.parties || []);
     setLoading(false);
-  }, [search]);
+  }, [searchQ]);
 
   useEffect(() => { load(); }, [load]);
 
